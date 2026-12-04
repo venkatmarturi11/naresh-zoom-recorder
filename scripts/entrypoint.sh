@@ -28,7 +28,7 @@ echo "[entrypoint] Starting Cloudflare Quick Tunnel for noVNC (zero-config)..."
 (
     for attempt in $(seq 1 12); do
         nc -z 127.0.0.1 6080 >/dev/null 2>&1 || exit 0
-        cloudflared tunnel --url http://127.0.0.1:6080 >/tmp/cloudflared.log 2>&1 || true
+        cloudflared tunnel --no-autoupdate --url http://127.0.0.1:6080 >/tmp/cloudflared.log 2>&1 || true
         sleep_sec=$((attempt * 10))
         if [ "$sleep_sec" -gt 60 ]; then sleep_sec=60; fi
         echo "[entrypoint] Quick Tunnel exited (attempt ${attempt}/12); retrying in ${sleep_sec}s..." >> /tmp/cloudflared-runner.log

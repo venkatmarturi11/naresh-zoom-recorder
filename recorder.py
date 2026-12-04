@@ -1803,8 +1803,18 @@ async def click_browser_join(zp) -> bool:
     pat = re.compile(r"join from (your )?browser", re.I)
     url_before = zp.url
 
-    # Strategy 1: Natural human Bézier move and click on the 'Join from browser' element
+    # Strategy 1: Prefer explicit <a> 'Join from Your Browser' links first, then role link/button
     for frame in zp.frames:
+        try:
+            a_loc = frame.locator("a").filter(has_text=pat).first
+            if await asyncio.wait_for(a_loc.count(), 2) > 0 and await asyncio.wait_for(a_loc.is_visible(), 2):
+                await a_loc.scroll_into_view_if_needed()
+                if await human_cursor.click(zp, a_loc):
+                    log("Human-clicked 'Join from browser' (anchor)")
+                    if await _wait_browser_join_nav(zp, url_before, wait_sec=6.0):
+                        return True
+        except Exception:
+            pass
         for r in ("link", "button"):
             try:
                 loc = frame.get_by_role(r, name=pat).first
@@ -1979,28 +1989,105 @@ async def on_signin_page(zp) -> bool:
         return False
 
 
+async def _find_in_pages_and_frames(zp, selectors: tuple[str, ...] | list[str]):
+    """Search current page frames and any open context pages/frames for first visible match."""
+    pages = [zp] + [p for p in zp.context.pages if p != zp and not p.is_closed()]
+    for pg in pages:
+        for fr in pg.frames:
+            for sel in selectors:
+                try:
+                    locs = fr.locator(sel)
+                    cnt = await asyncio.wait_for(locs.count(), 1.5)
+                    for i in range(min(cnt, 5)):
+                        loc = locs.nth(i)
+                        if await asyncio.wait_for(loc.is_visible(), 1.5):
+                            return pg, fr, loc
+                except Exception:
+                    continue
+    return None, None, None
+
+
 async def zoom_signin(zp) -> bool:
-    """Optional: sign in with a dedicated Zoom account (ZOOM_EMAIL / ZOOM_PASS)."""
+    """Sign in with a dedicated Zoom account (ZOOM_EMAIL / ZOOM_PASS).
+    Supports both single-page and 2-step (Email -> Continue/Next -> Password) forms,
+    across iframes or newly opened Zoom sign-in tabs."""
     if not (ZOOM_EMAIL and ZOOM_PASS):
         return False
+    EMAIL_SELS = (
+        "input#email", "input[name='email']", "input[type='email']",
+        "input[autocomplete='username']", "input[placeholder*='email' i]", "input[aria-label*='email' i]",
+    )
+    PW_SELS = ("input#password", "input[name='password']", "input[type='password']")
+    NEXT_SELS = (
+        "button#js_btn_next", "button:has-text('Continue')", "button:has-text('Next')",
+        "[role='button']:has-text('Continue')", "[role='button']:has-text('Next')", "button[type='submit']",
+    )
+    SUBMIT_SELS = (
+        "button#js_btn_login", "button:has-text('Sign In')", "button:has-text('Sign in')",
+        "button[type='submit']", "button:has-text('Continue')",
+    )
+
     try:
-        email = zp.locator("input#email, input[type='email'], input[placeholder*='email' i]").first
-        await email.wait_for(state="visible", timeout=5000)
-        await email.fill(ZOOM_EMAIL)
-        pw = zp.locator("input[type='password']").first
-        if not (await pw.count() and await pw.is_visible()):
-            try:
-                await zp.get_by_role("button", name=re.compile(r"^next$", re.I)).first.click(timeout=3000)
-            except Exception:
-                pass
-        await pw.wait_for(state="visible", timeout=10000)
-        await pw.fill(ZOOM_PASS)
-        await pw.press("Enter")
-        log("Submitted Zoom sign-in form")
-        await asyncio.sleep(5)
+        # 1. Wait up to 8s for email input OR password input across all open Zoom pages/frames
+        target_pg, email_loc, pw_loc = zp, None, None
+        end = time.monotonic() + 8.0
+        while time.monotonic() < end:
+            pg, _, el = await _find_in_pages_and_frames(zp, EMAIL_SELS)
+            if el is not None:
+                target_pg, email_loc = pg, el
+                break
+            pg, _, pl = await _find_in_pages_and_frames(zp, PW_SELS)
+            if pl is not None:
+                target_pg, pw_loc = pg, pl
+                break
+            await asyncio.sleep(0.5)
+
+        if email_loc is not None:
+            await human_cursor.type_text(target_pg, email_loc, ZOOM_EMAIL)
+            await asyncio.sleep(0.4)
+            # Check if password field is already visible on the same screen
+            _, _, pw_loc = await _find_in_pages_and_frames(target_pg, PW_SELS)
+            if pw_loc is None:
+                pg_n, _, next_btn = await _find_in_pages_and_frames(target_pg, NEXT_SELS)
+                if next_btn is not None:
+                    await human_cursor.click(pg_n, next_btn)
+                else:
+                    await email_loc.press("Enter")
+
+        # 2. Wait up to 12s for password field to appear after email / Continue step
+        if pw_loc is None:
+            end_pw = time.monotonic() + 12.0
+            while time.monotonic() < end_pw:
+                pg_p, _, pl = await _find_in_pages_and_frames(target_pg, PW_SELS)
+                if pl is not None:
+                    target_pg, pw_loc = pg_p, pl
+                    break
+                await asyncio.sleep(0.5)
+
+        if pw_loc is None:
+            log("Zoom sign-in: password field did not become visible (CAPTCHA or verification step may be active)")
+            return False
+
+        await human_cursor.type_text(target_pg, pw_loc, ZOOM_PASS)
+        await asyncio.sleep(0.4)
+        pg_s, _, sub_btn = await _find_in_pages_and_frames(target_pg, SUBMIT_SELS)
+        if sub_btn is not None:
+            await human_cursor.click(pg_s, sub_btn)
+        else:
+            await pw_loc.press("Enter")
+
+        log("Submitted Zoom sign-in credentials; waiting for meeting return...")
+        await asyncio.sleep(4)
+        # If sign-in opened a second tab that stayed signed in while original tab waits, refresh meeting if needed
+        if target_pg != zp and not target_pg.is_closed():
+            if await is_meeting_admitted(target_pg) or await is_real_prejoin(target_pg):
+                return True
+        if await is_real_prejoin(zp) and not await is_meeting_admitted(zp):
+            await click_prejoin_join(zp)
+            await asyncio.sleep(3)
         return True
     except Exception as e:
-        log(f"Zoom sign-in attempt failed ({type(e).__name__})")
+        log(f"Zoom sign-in attempt failed ({type(e).__name__}: {e})")
         return False
 
 
@@ -2473,18 +2560,21 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
         # If Zoom credentials are configured and Zoom shows bot/sign-in gate, sign in automatically once
         if (is_bot_wall or is_signin_wall) and ZOOM_EMAIL and ZOOM_PASS and not auto_signin_tried:
             auto_signin_tried = True
+            clicked_signin = False
             for frame in zp.frames:
                 try:
                     signin_btn = frame.locator("button:has-text('Sign in to join'), a:has-text('Sign in to join')").first
                     if await signin_btn.count() and await signin_btn.is_visible():
                         step.record("Zoom Sign-in", "🔑", "Bot/sign-in gate detected; signing in via ZOOM_EMAIL")
                         await human_cursor.click(zp, signin_btn)
+                        clicked_signin = True
                         await asyncio.sleep(2.5)
                         break
                 except Exception:
                     pass
-            if await on_signin_page(zp):
-                await zoom_signin(zp)
+            if clicked_signin or await on_signin_page(zp):
+                if await zoom_signin(zp):
+                    continue  # Re-evaluate admission/prejoin state before triggering VNC alert
 
         if needs_human and not human_interaction_notified:
             human_interaction_notified = True
@@ -3153,7 +3243,7 @@ async def main() -> int:
         media.start()
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-04b (single-click web client + prejoin mount warmup + VNC retry)")
+        log("Recorder build 2026-12-04c (2-step Zoom Continue/Next sign-in + anchor-first join)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
