@@ -972,10 +972,11 @@ class FFmpegRecorder:
                 "-c:a", "aac", "-b:a", "128k",
                 path,
             ]
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=open(FFMPEG_LOG, "ab"),
-        )
+        with open(FFMPEG_LOG, "ab") as err_f:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=err_f,
+            )
         self._segments.append(path)
         return proc
 
@@ -2426,7 +2427,7 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
 
         # Check if human interaction is required
         url_lower = zp.url.lower()
-        is_bot_wall = "automated bots" in text.lower() or "bot" in text.lower()
+        is_bot_wall = bool(re.search(r"(automated bots?|bots? aren't allowed|\bbot\b)", text, re.I))
         is_signin_wall = await on_signin_page(zp) or re.search(r"sign-?in|sign-?up|register|login", url_lower)
         is_waiting_room = bool(WAITING_ROOM_RE.search(text))
         is_captcha = "recaptcha" in text.lower() or "challenge" in text.lower()
