@@ -1782,9 +1782,24 @@ async def click_join(context, page, btn, wait_sec: int = 25):
 # --------------------------------------------------------------------------
 # State 4: Zoom web client, strictly no mic / no video
 # --------------------------------------------------------------------------
+async def _wait_browser_join_nav(zp, url_before: str, wait_sec: float = 6.0) -> bool:
+    """Wait after clicking 'Join from browser' so JS redirect completes without double-clicking."""
+    deadline = time.monotonic() + wait_sec
+    while time.monotonic() < deadline:
+        try:
+            if zp.url != url_before or "/wc/" in zp.url:
+                return True
+            if await _has_webclient(zp.context, zp):
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    return False
+
+
 async def click_browser_join(zp) -> bool:
     """Click 'Join from browser' on Zoom's launch page using real human cursor physics.
-    Dispatches genuine CDP pointer events with isTrusted === true to bypass bot detection."""
+    Waits cleanly for organic navigation before trying fallback selectors."""
     pat = re.compile(r"join from (your )?browser", re.I)
     url_before = zp.url
 
@@ -1797,13 +1812,12 @@ async def click_browser_join(zp) -> bool:
                     await loc.scroll_into_view_if_needed()
                     if await human_cursor.click(zp, loc):
                         log(f"Human-clicked 'Join from browser' ({r})")
-                        await asyncio.sleep(2.0)
-                        if zp.url != url_before or "/wc/" in zp.url:
+                        if await _wait_browser_join_nav(zp, url_before, wait_sec=6.0):
                             return True
             except Exception:
                 continue
 
-    # Strategy 2: Selector-based human click
+    # Strategy 2: Selector-based human click (only if Strategy 1 failed to navigate)
     for frame in zp.frames:
         try:
             links = frame.locator("a, button, [role='button']").filter(has_text=pat)
@@ -1813,8 +1827,7 @@ async def click_browser_join(zp) -> bool:
                     await l0.scroll_into_view_if_needed()
                     if await human_cursor.click(zp, l0):
                         log("Human-clicked 'Join from browser' (selector)")
-                        await asyncio.sleep(2.0)
-                        if zp.url != url_before or "/wc/" in zp.url:
+                        if await _wait_browser_join_nav(zp, url_before, wait_sec=5.0):
                             return True
         except Exception:
             pass
@@ -1835,8 +1848,7 @@ async def click_browser_join(zp) -> bool:
         if wc_url and _is_zoom_host(wc_url):
             log(f"Extracted web client URL from page: {mask_url(wc_url)}")
             await zp.goto(wc_url, wait_until="commit", timeout=15000)
-            await asyncio.sleep(2)
-            if zp.url != url_before or "/wc/" in zp.url:
+            if await _wait_browser_join_nav(zp, url_before, wait_sec=4.0):
                 return True
     except Exception:
         pass
@@ -2185,12 +2197,33 @@ async def click_prejoin_join(zp) -> bool:
     return False
 
 
+async def _wait_prejoin_ui_mounted(zp, timeout: float = 15.0) -> None:
+    """Wait for the React pre-join UI (name input or Join button) to render before mouse warmup."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if await in_meeting(zp) or await on_signin_page(zp) or is_generic_join_page(zp):
+            return
+        for frame in zp.frames:
+            try:
+                ctl = frame.locator(
+                    "button.preview-join-button, button[class*='preview-join'], "
+                    "button.zm-btn--primary, input#input-for-name, input#inputname"
+                ).first
+                if await ctl.count() and await ctl.is_visible():
+                    return
+            except Exception:
+                continue
+        await human_cursor.ambient_wander(zp)
+        await asyncio.sleep(0.8)
+
+
 async def zoom_prejoin(zp) -> None:
     deadline = time.monotonic() + 60
     clicked_join = False
     step.record("Zoom Pre-Join", "⚙️", "Handling pre-join prompts (name entry, mic mute verification)")
-    # Authentic human warm-up on entering pre-join: look around preview, move cursor naturally
-    await human_cursor.warmup(zp, duration_sec=random.uniform(3.0, 4.5))
+    # Wait until React pre-join screen is actually mounted so bot telemetry receives full warmup
+    await _wait_prejoin_ui_mounted(zp, timeout=15.0)
+    await human_cursor.warmup(zp, duration_sec=random.uniform(3.5, 5.2))
 
     while time.monotonic() < deadline:
         if await in_meeting(zp):
@@ -2220,7 +2253,7 @@ async def zoom_prejoin(zp) -> None:
                         await human_cursor.type_text(zp, name_in, PARTICIPANT_NAME)
                         step.record("Participant Name", "👤", f"Human-typed student display name: {PARTICIPANT_NAME}")
                         await human_cursor.ambient_wander(zp)
-                        await asyncio.sleep(random.uniform(1.0, 1.8))
+                        await asyncio.sleep(random.uniform(0.8, 1.4))
                         break
             except Exception:
                 continue
@@ -2231,7 +2264,7 @@ async def zoom_prejoin(zp) -> None:
                 if await signin_btn.count() and await signin_btn.is_visible():
                     if ZOOM_EMAIL and ZOOM_PASS:
                         step.record("Zoom Pre-Join", "🔑", "Bot check requested sign-in; signing in with ZOOM_EMAIL")
-                        await signin_btn.click()
+                        await human_cursor.click(zp, signin_btn)
                         await asyncio.sleep(2)
                         if await zoom_signin(zp):
                             return
@@ -2240,9 +2273,10 @@ async def zoom_prejoin(zp) -> None:
             except Exception:
                 pass
 
-        # Natural human dwell & hesitation before clicking Join
-        await human_cursor.ambient_wander(zp)
-        await asyncio.sleep(random.uniform(2.0, 3.5))
+        # Active subtle human exploration before clicking Join (avoid long dead freeze)
+        for _ in range(random.randint(2, 3)):
+            await human_cursor.ambient_wander(zp)
+            await asyncio.sleep(random.uniform(0.6, 1.1))
 
         if await click_prejoin_join(zp):
             clicked_join = True
@@ -2398,6 +2432,8 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
     started_wait = time.monotonic()
     last_diag = -60.0
     human_interaction_notified = False
+    vnc_url_sent = False
+    auto_signin_tried = False
     stable = 0
 
     step.record("Meeting Admission", "⏳", f"Verifying Zoom meeting admission (timeout: {max_wait}s)...")
@@ -2434,9 +2470,27 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
 
         needs_human = is_bot_wall or is_signin_wall or is_waiting_room or is_captcha
 
+        # If Zoom credentials are configured and Zoom shows bot/sign-in gate, sign in automatically once
+        if (is_bot_wall or is_signin_wall) and ZOOM_EMAIL and ZOOM_PASS and not auto_signin_tried:
+            auto_signin_tried = True
+            for frame in zp.frames:
+                try:
+                    signin_btn = frame.locator("button:has-text('Sign in to join'), a:has-text('Sign in to join')").first
+                    if await signin_btn.count() and await signin_btn.is_visible():
+                        step.record("Zoom Sign-in", "🔑", "Bot/sign-in gate detected; signing in via ZOOM_EMAIL")
+                        await human_cursor.click(zp, signin_btn)
+                        await asyncio.sleep(2.5)
+                        break
+                except Exception:
+                    pass
+            if await on_signin_page(zp):
+                await zoom_signin(zp)
+
         if needs_human and not human_interaction_notified:
             human_interaction_notified = True
-            vnc_url = await wait_for_vnc_url(timeout=15.0) or "(tunnel URL not yet available)"
+            vnc_url = await wait_for_vnc_url(timeout=15.0)
+            vnc_url_sent = bool(vnc_url and vnc_url.startswith("http"))
+            vnc_disp = vnc_url if vnc_url_sent else "(retrying tunnel in background...)"
             if is_bot_wall:
                 reason = "Bot verification challenge presented by Zoom"
             elif is_signin_wall:
@@ -2449,17 +2503,26 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
                 reason = "Manual interaction required"
 
             log(f"⚠️ [Meeting State] Human interaction required: {reason}")
-            log(f"🖥️ Remote Desktop available at: {vnc_url}")
-            step.record("Human Interaction", "⚠️", f"{reason}. Connect via Remote Desktop: {vnc_url}")
+            log(f"🖥️ Remote Desktop available at: {vnc_disp}")
+            step.record("Human Interaction", "⚠️", f"{reason}. Connect via Remote Desktop: {vnc_disp}")
 
             alert_msg = (
                 f"⚠️ Action Required: {reason}!\n\n"
                 f"Zoom requires user interaction to join the meeting.\n"
-                f"🖥️ Remote Desktop: {vnc_url}\n\n"
+                f"🖥️ Remote Desktop: {vnc_disp}\n\n"
                 f"Open this link in your mobile or laptop browser to interact with Chrome and join."
             )
             await notify(alert_msg)
             await notify_photo(zp, f"⚠️ Action Required: {reason}")
+
+        # If background Quick Tunnel recovery succeeds later, deliver the URL immediately
+        if human_interaction_notified and not vnc_url_sent:
+            late_vnc = _get_vnc_url()
+            if late_vnc and late_vnc.startswith("http"):
+                vnc_url_sent = True
+                log(f"🔗 Remote Desktop URL now active: {late_vnc}")
+                step.record("Remote Desktop", "🔗", f"Web VNC ready: {late_vnc}")
+                await notify(f"🔗 Remote Desktop is now ready:\n{late_vnc}")
 
         await dismiss_popups(zp)
 
@@ -2471,8 +2534,9 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
             vnc_info = f" | Remote Desktop: {_get_vnc_url()}" if _get_vnc_url() else ""
             log(f"Waiting for meeting admission ({remaining}s remaining{vnc_info}): {snippet}")
 
-        # Continuous natural ambient human cursor movement while waiting for admission
-        await human_cursor.ambient_wander(zp)
+        # Keep natural mouse drift only while waiting before human takes control via VNC
+        if not human_interaction_notified:
+            await human_cursor.ambient_wander(zp)
 
         # Keep browser open and alive for human interaction through noVNC
         await asyncio.sleep(1.5)
@@ -3089,7 +3153,7 @@ async def main() -> int:
         media.start()
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-04a (Zoom-tab-only fullscreen + crop fallback capture)")
+        log("Recorder build 2026-12-04b (single-click web client + prejoin mount warmup + VNC retry)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
