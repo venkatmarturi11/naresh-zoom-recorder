@@ -941,22 +941,37 @@ class FFmpegRecorder:
         self._segments: list[str] = []
         self._seg_idx = 0
         self._thread: threading.Thread | None = None
+        self._grab_region: tuple[int, int, int, int] | None = None
 
     def _seg_path(self) -> str:
         return str(self._seg_dir / f"seg_{self._seg_idx:04d}.mkv")
 
     def _launch(self) -> subprocess.Popen:
         path = self._seg_path()
-        cmd = [
-            "ffmpeg", "-y",
-            "-thread_queue_size", "1024", "-f", "x11grab",
-            "-video_size", "1920x1080", "-framerate", "30", "-i", f"{DISPLAY}.0",
-            "-thread_queue_size", "1024", "-f", "pulse", "-i", f"{SINK}.monitor",
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-            "-crf", "22", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "128k",
-            path,
-        ]
+        if self._grab_region is not None:
+            gx, gy, gw, gh = self._grab_region
+            cmd = [
+                "ffmpeg", "-y",
+                "-thread_queue_size", "1024", "-f", "x11grab",
+                "-video_size", f"{gw}x{gh}", "-framerate", "30", "-i", f"{DISPLAY}.0+{gx},{gy}",
+                "-thread_queue_size", "1024", "-f", "pulse", "-i", f"{SINK}.monitor",
+                "-vf", "scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                path,
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y",
+                "-thread_queue_size", "1024", "-f", "x11grab",
+                "-video_size", "1920x1080", "-framerate", "30", "-i", f"{DISPLAY}.0",
+                "-thread_queue_size", "1024", "-f", "pulse", "-i", f"{SINK}.monitor",
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-crf", "22", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                path,
+            ]
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL, stderr=open(FFMPEG_LOG, "ab"),
@@ -964,7 +979,13 @@ class FFmpegRecorder:
         self._segments.append(path)
         return proc
 
-    def start(self) -> None:
+    def start(self, grab_region: tuple[int, int, int, int] | None = None) -> None:
+        self._grab_region = grab_region
+        if grab_region is not None:
+            gx, gy, gw, gh = grab_region
+            log(f"🎥 FFmpeg capturing Zoom tab viewport only: {gw}x{gh}+{gx},{gy} -> 1920x1080")
+        else:
+            log("🎥 FFmpeg capturing Zoom tab fullscreen (1920x1080)")
         self._seg_dir.mkdir(parents=True, exist_ok=True)
         for old in self._seg_dir.glob("seg_*.mkv"):
             try:
@@ -2494,49 +2515,226 @@ async def join_audio(zp) -> None:
 
 
 # --------------------------------------------------------------------------
-# State 5: clean presentation view (Image 1 layout)
+# State 5: Zoom-tab-only fullscreen + clean presentation view (Image 1 layout)
 # --------------------------------------------------------------------------
-async def set_clean_presentation_view(zp) -> None:
+async def _viewport_metrics(zp) -> dict:
+    """Measure browser tab viewport vs outer window and screen dimensions."""
+    try:
+        return await zp.evaluate("""() => ({
+            iw: window.innerWidth || 0,
+            ih: window.innerHeight || 0,
+            ow: window.outerWidth || 0,
+            oh: window.outerHeight || 0,
+            sx: window.screenX || 0,
+            sy: window.screenY || 0,
+            sw: (window.screen && window.screen.width) || 1920,
+            sh: (window.screen && window.screen.height) || 1080,
+        })""")
+    except Exception:
+        return {}
+
+
+def _fills_screen(m: dict) -> bool:
+    if not m:
+        return False
+    sw = m.get("sw") or 1920
+    sh_val = m.get("sh") or 1080
+    return m.get("iw", 0) >= sw - 2 and m.get("ih", 0) >= sh_val - 2
+
+
+async def close_non_meeting_tabs(context, zp) -> None:
+    """Close leftover non-meeting tabs so ONLY the Zoom meeting tab stays open and focused."""
+    zp_url = (zp.url or "").lower()
+    for p in list(context.pages):
+        if p == zp or p.is_closed():
+            continue
+        try:
+            url = (p.url or "").lower()
+            if not _is_zoom_host(url) or ("/wc/" in zp_url and "/wc/" not in url):
+                await p.close()
+        except Exception:
+            pass
+    try:
+        is_hidden = await zp.evaluate("document.hidden || document.visibilityState !== 'visible'")
+        if is_hidden or len(context.pages) > 1:
+            await zp.bring_to_front()
+    except Exception:
+        try:
+            await zp.bring_to_front()
+        except Exception:
+            pass
+
+
+async def _wait_for_fullscreen(zp, timeout: float = 0.9) -> dict:
+    deadline = time.monotonic() + timeout
+    m = await _viewport_metrics(zp)
+    while not _fills_screen(m) and time.monotonic() < deadline:
+        await asyncio.sleep(0.15)
+        m = await _viewport_metrics(zp)
+    return m
+
+
+async def _get_cdp_window_state(zp) -> str:
+    try:
+        cdp = await zp.context.new_cdp_session(zp)
+        try:
+            win = await cdp.send("Browser.getWindowForTarget")
+            return (win.get("bounds") or {}).get("windowState", "")
+        finally:
+            await cdp.detach()
+    except Exception:
+        return ""
+
+
+async def ensure_browser_fullscreen(zp, *, settle: bool = False) -> bool:
     """
-    Configures Zoom Web Client to match the target clean presentation layout (Image 1):
+    Put Chrome into browser-level fullscreen (CDP / F11) so Chrome's tabs, URL bar,
+    and XFCE window borders disappear and ONLY the Zoom meeting tab fills 1920x1080.
+    Returns True if newly entered fullscreen during this call.
+    """
+    try:
+        await close_non_meeting_tabs(zp.context, zp)
+    except Exception:
+        pass
+
+    m = await _viewport_metrics(zp)
+    if _fills_screen(m):
+        return False
+
+    try:
+        await zp.bring_to_front()
+    except Exception:
+        pass
+
+    # 1. Preferred: declarative CDP windowState='fullscreen' (idempotent, never toggles off)
+    try:
+        cdp = await zp.context.new_cdp_session(zp)
+        try:
+            win = await cdp.send("Browser.getWindowForTarget")
+            win_id = win.get("windowId")
+            win_state = (win.get("bounds") or {}).get("windowState", "")
+            if win_id is not None and win_state != "fullscreen":
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": win_id, "bounds": {"windowState": "fullscreen"}},
+                )
+        finally:
+            await cdp.detach()
+    except Exception as e:
+        log(f"CDP fullscreen attempt skipped ({type(e).__name__})")
+
+    m = await _wait_for_fullscreen(zp, timeout=0.9)
+
+    # 2. Fallback: blur any focused control & press F11 via Playwright (skip if already fullscreen)
+    if not _fills_screen(m) and await _get_cdp_window_state(zp) != "fullscreen":
+        try:
+            await zp.evaluate(
+                "document.activeElement && document.activeElement.blur && document.activeElement.blur()"
+            )
+        except Exception:
+            pass
+        try:
+            await zp.keyboard.press("F11")
+        except Exception:
+            pass
+        m = await _wait_for_fullscreen(zp, timeout=1.0)
+
+    # 3. Last resort: X11 F11 via xdotool
+    if not _fills_screen(m) and await _get_cdp_window_state(zp) != "fullscreen":
+        try:
+            await asyncio.to_thread(sh, ["xdotool", "key", "--clearmodifiers", "F11"], timeout=3)
+        except Exception:
+            pass
+        m = await _wait_for_fullscreen(zp, timeout=1.0)
+
+    if _fills_screen(m):
+        log(f"🖥️ Zoom tab fullscreen active ({m.get('iw')}x{m.get('ih')}) — Chrome bars hidden")
+        if settle:
+            # Let Chromium's temporary 'Press F11 to exit full screen' toast fade before Frame 1
+            await asyncio.sleep(2.5)
+        return True
+
+    log(
+        f"⚠️ Tab viewport is {m.get('iw')}x{m.get('ih')} (window {m.get('ow')}x{m.get('oh')}); "
+        "FFmpeg fallback will crop Chrome bars"
+    )
+    return False
+
+
+async def get_ffmpeg_grab_region(zp) -> tuple[int, int, int, int] | None:
+    """
+    Return None when the Zoom meeting tab viewport already fills the entire screen (1920x1080).
+    Otherwise compute exact X11 capture bounds (x, y, w, h) covering ONLY the Zoom tab viewport.
+    """
+    m = await _viewport_metrics(zp)
+    if not m or _fills_screen(m):
+        return None
+
+    iw, ih = int(m.get("iw", 0)), int(m.get("ih", 0))
+    ow, oh = int(m.get("ow", 0)), int(m.get("oh", 0))
+    sx, sy = int(m.get("sx", 0)), int(m.get("sy", 0))
+    sw = int(m.get("sw", 1920)) or 1920
+    sh_val = int(m.get("sh", 1080)) or 1080
+    if iw < 320 or ih < 240:
+        return None
+
+    side_border = max(0, (ow - iw) // 2) if ow >= iw else 0
+    top_chrome = max(0, oh - ih - min(side_border, 8)) if oh >= ih else 0
+
+    w = max(320, min(sw, (iw // 2) * 2))
+    h = max(240, min(sh_val, (ih // 2) * 2))
+    x = max(0, min(sw - w, sx + side_border))
+    y = max(0, min(sh_val - h, sy + top_chrome))
+    return (x, y, w, h)
+
+
+async def set_clean_presentation_view(
+    zp, *, settle_fullscreen: bool = False, keep_fullscreen: bool = True
+) -> None:
+    """
+    Configures Zoom Web Client to match the target clean presentation layout (Image 1)
+    while recording ONLY the Zoom meeting tab (zero Chrome tabs/address bar/desktop):
     - NO Zoom internal full screen mode (prevents black letterbox/pillarbox canvas).
-    - Exits full screen if active (presses Escape and clicks Exit Full Screen).
+    - Keeps Chrome itself in browser fullscreen (CDP / F11) so the Zoom tab fills 1920x1080.
     - Hides the top participant video filmstrip/gallery tiles so the slide fills width/height.
     - Dismisses popups ('Introducing My Notes', hardware acceleration warning banner).
     - Injects CSS to keep view permanently clean while preserving the bottom toolbar (#wc-footer).
     """
-    # 1. Ensure NOT in Zoom internal full screen
+    # 1. Exit Zoom internal HTML5/DOM fullscreen cleanly without disturbing Chrome browser fullscreen
     try:
-        is_fullscreen = False
-        try:
-            is_fullscreen = await zp.evaluate(
-                "Boolean(document.fullscreenElement || document.webkitFullscreenElement || "
-                "document.querySelector('.exit-fullscreen, [class*=\"fullscreen-exit\"], button[aria-label*=\"exit full\" i]'))"
+        has_dom_fs = await zp.evaluate(
+            "Boolean(document.fullscreenElement || document.webkitFullscreenElement)"
+        )
+        if has_dom_fs:
+            await zp.evaluate(
+                "() => (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)"
             )
-        except Exception:
-            pass
-
-        if is_fullscreen:
-            await zp.keyboard.press("Escape")
             await asyncio.sleep(0.3)
-
-            for frame in zp.frames:
-                try:
-                    exit_fs = frame.locator(
-                        "button[aria-label*='exit full' i], button[title*='exit full' i], "
-                        "button:has-text('Exit Full Screen'), [class*='exit-fullscreen'], "
-                        "[class*='fullscreen-exit']"
-                    ).first
-                    if await exit_fs.count() and await exit_fs.is_visible():
-                        await exit_fs.click(timeout=800)
-                        await asyncio.sleep(0.3)
-                        break
-                except Exception:
-                    continue
     except Exception:
         pass
 
-    # 2. Try to hide video panel via Zoom UI if present
+    try:
+        for frame in zp.frames:
+            try:
+                exit_fs = frame.locator(
+                    "button[aria-label*='exit full' i], button[title*='exit full' i], "
+                    "button:has-text('Exit Full Screen'), [class*='exit-fullscreen'], "
+                    "[class*='fullscreen-exit']"
+                ).first
+                if await exit_fs.count() and await exit_fs.is_visible():
+                    await exit_fs.click(timeout=800)
+                    await asyncio.sleep(0.3)
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # 2. Ensure Chrome itself is in browser fullscreen (ONLY Zoom tab visible, zero Chrome UI)
+    if keep_fullscreen:
+        await ensure_browser_fullscreen(zp, settle=settle_fullscreen)
+
+    # 3. Try to hide video panel via Zoom UI if present
     try:
         for frame in zp.frames:
             try:
@@ -2551,17 +2749,17 @@ async def set_clean_presentation_view(zp) -> None:
     except Exception:
         pass
 
-    # 3. Dismiss any visible popups (Notes "Got it", hardware acceleration "x", etc.)
+    # 4. Dismiss any visible popups (Notes "Got it", hardware acceleration "x", etc.)
     await dismiss_popups(zp)
 
-    # 4. Inject CSS to hide top filmstrip, popovers, and banners permanently
+    # 5. Inject CSS to hide top filmstrip, popovers, and banners permanently
     await inject_hide_css(zp)
 
 
 # --------------------------------------------------------------------------
 # State 6: meeting monitor
 # --------------------------------------------------------------------------
-async def monitor(zp, started: float) -> str:
+async def monitor(zp, started: float, keep_fullscreen: bool = True) -> str:
     failures = 0
     last_housekeeping = 0.0
     last_progress_log = time.monotonic()
@@ -2593,7 +2791,7 @@ async def monitor(zp, started: float) -> str:
 
         if time.monotonic() - last_housekeeping > 10:
             last_housekeeping = time.monotonic()
-            await set_clean_presentation_view(zp)
+            await set_clean_presentation_view(zp, keep_fullscreen=keep_fullscreen)
         await asyncio.sleep(3)
 
 
@@ -2665,10 +2863,11 @@ async def manual_wait_for_meeting(context, timeout: int, vnc_already_sent: bool 
     raise RuntimeError(f"Manual mode timeout: no Zoom meeting joined within {timeout}s")
 
 
-async def manual_monitor(zp, started: float) -> str:
-    """Meeting monitor for manual mode — passive only, no dismiss_popups or CSS injection."""
+async def manual_monitor(zp, started: float, keep_fullscreen: bool = True) -> str:
+    """Meeting monitor for manual mode — passive DOM monitoring while keeping Zoom tab fullscreen."""
     failures = 0
     last_progress_log = time.monotonic()
+    last_fs_check = 0.0
     while True:
         elapsed = time.monotonic() - started
         if elapsed >= MAX_MEETING_SEC:
@@ -2692,6 +2891,10 @@ async def manual_monitor(zp, started: float) -> str:
             last_progress_log = time.monotonic()
             mins_elapsed = int(elapsed / 60)
             step.record("Recording Active", "⏺️", f"Recording in progress: {mins_elapsed} mins elapsed")
+
+        if keep_fullscreen and time.monotonic() - last_fs_check > 10:
+            last_fs_check = time.monotonic()
+            await ensure_browser_fullscreen(zp)
 
         await asyncio.sleep(3)
 
@@ -2885,7 +3088,7 @@ async def main() -> int:
         media.start()
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-11-26h (restored monitor loop — full duration recording)")
+        log("Recorder build 2026-12-04a (Zoom-tab-only fullscreen + crop fallback capture)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
@@ -3040,16 +3243,17 @@ async def main() -> int:
                     )
                     zoom_active.set()
 
-                    await set_clean_presentation_view(zoom_page)
+                    await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
                     await notify_photo(zoom_page, "📸 You're in the meeting — recording starts now")
 
-                    recorder.start()
+                    grab_region = await get_ffmpeg_grab_region(zoom_page)
+                    recorder.start(grab_region=grab_region)
                     started = time.monotonic()
-                    step.record("1080p Recording", "🎥", f"Recording started (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
+                    step.record("1080p Recording", "🎥", f"Recording Zoom tab only (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
                     await notify("✅ Meeting detected & recording started (manual mode)")
 
-                    # Passive monitor — no dismiss_popups or CSS injection
-                    end_reason = await manual_monitor(zoom_page, started)
+                    # Passive DOM monitor while keeping Zoom tab fullscreen
+                    end_reason = await manual_monitor(zoom_page, started, keep_fullscreen=(grab_region is None))
                     step.record("Meeting Concluded", "🏁", f"Meeting finished: {end_reason}")
                     log(f"Recording ends: {end_reason}")
 
@@ -3071,16 +3275,16 @@ async def main() -> int:
                     await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
                     await join_audio(zoom_page)
                     dismiss_browser_prompt()
-                    await set_clean_presentation_view(zoom_page)
+                    await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
                     await notify_photo(zoom_page, "📸 Joined the meeting - recording starts now")
 
-                    recorder.start()
+                    grab_region = await get_ffmpeg_grab_region(zoom_page)
+                    recorder.start(grab_region=grab_region)
                     started = time.monotonic()
-                    step.record("1080p Recording", "🎥", f"Recording started (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
+                    step.record("1080p Recording", "🎥", f"Recording Zoom tab only (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
                     await notify("✅ Joined class & started 1080p recording")
 
-                    await set_clean_presentation_view(zoom_page)
-                    end_reason = await monitor(zoom_page, started)
+                    end_reason = await monitor(zoom_page, started, keep_fullscreen=(grab_region is None))
                     step.record("Meeting Concluded", "🏁", f"Meeting finished: {end_reason}")
                     log(f"Recording ends: {end_reason}")
             except asyncio.CancelledError:
