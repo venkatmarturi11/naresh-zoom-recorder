@@ -116,6 +116,40 @@ jobs:
             -e CF_TUNNEL_TOKEN -e VNC_PASSWORD -e VNC_PUBLIC_URL -e MANUAL_JOIN_WAIT_SEC -e MANUAL_MODE \
             "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
 
+      - name: Finalize & Upload Recording if Cancelled or Interrupted
+        if: always()
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          CLASS_KEYWORD: ${{ inputs.class_keyword || vars.CLASS_KEYWORD || 'React JS' }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
+          # Ensure any lingering container stops gracefully so MKV segments flush cleanly
+          docker ps -q --filter "ancestor=$IMAGE" | xargs -r docker stop -t 8 || true
+
+          if [ -f out/.telegram_uploaded ]; then
+            echo "Recording already uploaded to Telegram during main step."
+            exit 0
+          fi
+          if [ ! -s out/class_recording.mp4 ] && ! ls out/segments/seg_*.mkv >/dev/null 2>&1; then
+            echo "No recording MP4 or MKV segments found; nothing to upload."
+            exit 0
+          fi
+
+          echo "Main step stopped/cancelled before Telegram upload finished; finalizing and uploading..."
+          docker run --rm \
+            --entrypoint python \
+            -v "$PWD/out:/out" \
+            -e RECORD_PATH=/out/class_recording.mp4 \
+            -e STEP_SUMMARY_PATH=/out/step_summary.md \
+            -e TZ=Asia/Kolkata \
+            -e TG_API_ID -e TG_API_HASH -e TG_BOT_TOKEN -e TG_CHAT_ID \
+            -e CLASS_KEYWORD \
+            "$IMAGE" \
+            /app/recorder.py --finalize-upload
+
       - name: Publish Step Summary to GitHub Job
         if: always()
         run: |

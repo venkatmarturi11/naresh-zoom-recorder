@@ -691,6 +691,8 @@ class StepTracker:
         )
         try:
             p = Path(self.path)
+            if "--finalize-upload" in sys.argv and p.exists() and p.stat().st_size > 0:
+                return
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(header, encoding="utf-8")
         except Exception:
@@ -1048,6 +1050,17 @@ class FFmpegRecorder:
             log(f"🎥 FFmpeg capturing Zoom tab viewport only: {gw}x{gh}+{gx},{gy} -> 1920x1080")
         else:
             log("🎥 FFmpeg capturing Zoom tab fullscreen (1920x1080)")
+        out_dir = Path(self.out_path).parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for marker in (".remux_done", ".telegram_uploaded"):
+            try:
+                (out_dir / marker).unlink(missing_ok=True)
+            except Exception:
+                pass
+        try:
+            (out_dir / ".class_title").write_text(ACTIVE_CLASS_TITLE, encoding="utf-8")
+        except Exception:
+            pass
         self._seg_dir.mkdir(parents=True, exist_ok=True)
         for old in self._seg_dir.glob("seg_*.mkv"):
             try:
@@ -1112,30 +1125,59 @@ class FFmpegRecorder:
                  if Path(s).exists() and Path(s).stat().st_size > 0]
         if not valid:
             return
-        if len(valid) == 1:
-            self._remux(valid[0], self.out_path)
-        else:
-            log(f"Joining {len(valid)} recording segments")
-            self._concat_remux(valid, self.out_path)
+        finalize_segments(valid, self.out_path, self._seg_dir)
 
-    def _remux(self, src: str, dst: str) -> None:
-        r = sh(["ffmpeg", "-y", "-i", src, "-c", "copy",
-                "-movflags", "+faststart", dst])
-        if r.returncode != 0:
-            log("Remux to MP4 failed; copying MKV as fallback")
-            shutil.copy2(src, dst)
 
-    def _concat_remux(self, segs: list[str], dst: str) -> None:
-        lst = str(self._seg_dir / "concat.txt")
-        with open(lst, "w") as f:
-            for s in segs:
-                f.write(f"file '{Path(s).as_posix()}'\n")
-        r = sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0",
-                "-i", lst, "-c", "copy", "-movflags", "+faststart", dst])
-        if r.returncode != 0:
-            log("Segment concat failed; using largest segment as fallback")
-            biggest = max(segs, key=lambda s: Path(s).stat().st_size)
-            self._remux(biggest, dst)
+def _remux_to_mp4(src: str, dst: str) -> None:
+    tmp_dst = str(Path(dst).with_name(f".{Path(dst).stem}.tmp.mp4"))
+    r = sh(["ffmpeg", "-y", "-i", src, "-c", "copy", "-movflags", "+faststart", tmp_dst])
+    if r.returncode != 0:
+        r = sh(["ffmpeg", "-y", "-err_detect", "ignore_err", "-i", src, "-c", "copy", "-movflags", "+faststart", tmp_dst])
+    if r.returncode == 0 and Path(tmp_dst).exists() and Path(tmp_dst).stat().st_size > 0:
+        os.replace(tmp_dst, dst)
+    else:
+        try:
+            Path(tmp_dst).unlink(missing_ok=True)
+        except Exception:
+            pass
+        log("Remux to MP4 failed; copying MKV as fallback")
+        shutil.copy2(src, dst)
+
+
+def _concat_remux_to_mp4(segs: list[str], dst: str, seg_dir: Path) -> None:
+    lst = str(seg_dir / "concat.txt")
+    with open(lst, "w", encoding="utf-8") as f:
+        for s in segs:
+            f.write(f"file '{Path(s).as_posix()}'\n")
+    tmp_dst = str(Path(dst).with_name(f".{Path(dst).stem}.tmp.mp4"))
+    r = sh(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", "-movflags", "+faststart", tmp_dst])
+    if r.returncode == 0 and Path(tmp_dst).exists() and Path(tmp_dst).stat().st_size > 0:
+        os.replace(tmp_dst, dst)
+    else:
+        try:
+            Path(tmp_dst).unlink(missing_ok=True)
+        except Exception:
+            pass
+        log("Segment concat failed; using largest segment as fallback")
+        biggest = max(segs, key=lambda s: Path(s).stat().st_size)
+        _remux_to_mp4(biggest, dst)
+
+
+def finalize_segments(valid: list[str], dst: str, seg_dir: Path) -> None:
+    """Remux 1 or more MKV segments into a valid faststart MP4 and write completion marker."""
+    if not valid:
+        return
+    if len(valid) == 1:
+        _remux_to_mp4(valid[0], dst)
+    else:
+        log(f"Joining {len(valid)} recording segments")
+        _concat_remux_to_mp4(valid, dst, seg_dir)
+    out = Path(dst)
+    if out.exists() and out.stat().st_size > 50_000:
+        try:
+            (out.parent / ".remux_done").write_text("ok\n", encoding="utf-8")
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -3297,10 +3339,11 @@ async def main() -> int:
 
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
-    try:
-        loop.add_signal_handler(signal.SIGTERM, task.cancel)
-    except (NotImplementedError, RuntimeError):
-        pass
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, task.cancel)
+        except (NotImplementedError, RuntimeError):
+            pass
 
     media = MediaStack()
     recorder = FFmpegRecorder(RECORD_PATH)
@@ -3527,12 +3570,12 @@ async def main() -> int:
             finally:
                 if tab_closer_task:
                     tab_closer_task.cancel()
-                # Only finalize FFmpeg if recording was actually started
+                # Finalize FFmpeg FIRST so MKV -> MP4 completes within cancel timeout
                 if recorder.proc is not None:
                     step.record("Video Processing", "🔄", "Stopping FFmpeg & concatenating/remuxing segments to MP4 (+faststart)")
                     await asyncio.to_thread(recorder.stop)
                 try:
-                    await context.close()
+                    await asyncio.wait_for(context.close(), timeout=3.0)
                 except Exception:
                     pass
     except asyncio.CancelledError:
@@ -3544,7 +3587,7 @@ async def main() -> int:
     finally:
         media.stop()
 
-    # Upload whatever was recorded, even after an error
+    # Upload whatever was recorded, even after an error or cancellation
     out = Path(RECORD_PATH)
     if out.exists() and out.stat().st_size > 50_000:
         dur = probe_duration(str(out))
@@ -3558,6 +3601,10 @@ async def main() -> int:
             log(f"Upload failed ({type(e).__name__})")
             await notify(f"⚠️ Alert: recording finished but Telegram upload failed ({type(e).__name__})")
             return 1
+        try:
+            (out.parent / ".telegram_uploaded").write_text("ok\n", encoding="utf-8")
+        except Exception:
+            pass
         step.record("Telegram Upload", "✅", "Uploaded recording to Telegram successfully!")
         await notify("✅ Uploaded recording to Telegram")
     else:
@@ -3569,5 +3616,66 @@ async def main() -> int:
     return 1 if error else 0
 
 
+async def finalize_and_upload_main() -> int:
+    """Post-cancellation/crash recovery entrypoint: remux existing MKV segments and upload MP4 to Telegram."""
+    global ACTIVE_CLASS_TITLE
+    tg_required = ["TG_API_ID", "TG_API_HASH", "TG_BOT_TOKEN", "TG_CHAT_ID"]
+    missing = [n for n in tg_required if not _env(n)]
+    if missing:
+        print("Missing Telegram environment variables: " + ", ".join(missing), file=sys.stderr)
+        return 2
+
+    out = Path(RECORD_PATH)
+    out_dir = out.parent
+    if (out_dir / ".telegram_uploaded").exists():
+        log("Recording was already uploaded to Telegram; nothing to do.")
+        return 0
+
+    title_file = out_dir / ".class_title"
+    if title_file.exists():
+        t = title_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if t:
+            ACTIVE_CLASS_TITLE = t
+
+    seg_dir = out_dir / "segments"
+    valid_segs = sorted(
+        str(p) for p in seg_dir.glob("seg_*.mkv")
+        if p.is_file() and p.stat().st_size > 10_000
+    ) if seg_dir.exists() else []
+
+    remux_done = (out_dir / ".remux_done").exists()
+    out_valid = out.exists() and out.stat().st_size > 50_000 and probe_duration(str(out)) > 0
+
+    if valid_segs and (not remux_done or not out_valid):
+        log(f"🔄 Recovering & remuxing {len(valid_segs)} recorded MKV segment(s) after workflow stop/cancel...")
+        step.record("Cancel Recovery", "🔄", f"Finalizing {len(valid_segs)} segment(s) after cancellation/interruption")
+        await asyncio.to_thread(finalize_segments, valid_segs, str(out), seg_dir)
+
+    if out.exists() and out.stat().st_size > 50_000:
+        dur = probe_duration(str(out))
+        size_mb = out.stat().st_size / (1024 * 1024)
+        dur_str = f"{int(dur // 60)}m {int(dur % 60)}s"
+        step.record("Video Processing", "✅", f"Recovered MP4 ready: {size_mb:.1f} MB (Duration: {dur_str})")
+        try:
+            await upload_to_telegram(str(out))
+        except Exception as e:
+            step.record("Telegram Upload", "❌", f"Recovery upload failed ({type(e).__name__})")
+            log(f"Recovery upload failed ({type(e).__name__}: {e})")
+            await notify(f"⚠️ Alert: workflow was stopped, and Telegram recovery upload failed ({type(e).__name__})")
+            return 1
+        try:
+            (out_dir / ".telegram_uploaded").write_text("ok\n", encoding="utf-8")
+        except Exception:
+            pass
+        step.record("Telegram Upload", "✅", "Uploaded recording to Telegram after workflow cancellation!")
+        await notify(f"✅ Uploaded recording ({dur_str}, {size_mb:.1f} MB) to Telegram after workflow stop/cancel")
+        return 0
+
+    log("No valid recording >50KB found to upload after cancellation.")
+    return 0
+
+
 if __name__ == "__main__":
+    if "--finalize-upload" in sys.argv:
+        sys.exit(asyncio.run(finalize_and_upload_main()))
     sys.exit(asyncio.run(main()))
