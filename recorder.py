@@ -250,7 +250,8 @@ class HumanCursor:
 
     async def move_to(self, page, target_x: float, target_y: float, overshoot: bool = False) -> None:
         """Smoothly moves cursor to (target_x, target_y) along a curved human trajectory.
-        Simulates natural human motor control with acceleration, micro-tremors, and optional overshoot."""
+        Simulates natural human motor control with easing, micro-tremors, speed variance,
+        occasional brief mid-sweep micro-pauses, and optional overshoot correction."""
         start_x, start_y = self.x, self.y
         dist = math.hypot(target_x - start_x, target_y - start_y)
         if dist < 4:
@@ -261,24 +262,25 @@ class HumanCursor:
                 pass
             return
 
-        # Natural human overshoot for longer distances (approx 35% chance)
+        # Natural human overshoot for longer distances (approx 40% chance)
         final_x, final_y = target_x, target_y
-        if overshoot and dist > 90 and random.random() < 0.40:
-            overshoot_dist = random.uniform(8.0, 18.0)
+        if overshoot and dist > 90 and random.random() < 0.42:
+            overshoot_dist = random.uniform(8.0, 20.0)
             angle = math.atan2(target_y - start_y, target_x - start_x)
-            final_x = target_x + math.cos(angle) * overshoot_dist
-            final_y = target_y + math.sin(angle) * overshoot_dist
+            final_x = max(10.0, min(1910.0, target_x + math.cos(angle) * overshoot_dist))
+            final_y = max(10.0, min(1070.0, target_y + math.sin(angle) * overshoot_dist))
 
         mid_x = (start_x + final_x) / 2.0
         mid_y = (start_y + final_y) / 2.0
-        arc = random.uniform(-0.25, 0.25) * dist
+        arc = random.uniform(-0.28, 0.28) * dist
 
-        ctrl1_x = start_x + (mid_x - start_x) * 0.7 + arc * random.uniform(0.4, 0.9)
-        ctrl1_y = start_y + (mid_y - start_y) * 0.7 - arc * random.uniform(0.4, 0.9)
-        ctrl2_x = mid_x + (final_x - mid_x) * 0.8 - arc * random.uniform(0.3, 0.7)
-        ctrl2_y = mid_y + (final_y - mid_y) * 0.8 + arc * random.uniform(0.3, 0.7)
+        ctrl1_x = start_x + (mid_x - start_x) * random.uniform(0.55, 0.78) + arc * random.uniform(0.35, 0.9)
+        ctrl1_y = start_y + (mid_y - start_y) * random.uniform(0.55, 0.78) - arc * random.uniform(0.35, 0.9)
+        ctrl2_x = mid_x + (final_x - mid_x) * random.uniform(0.65, 0.88) - arc * random.uniform(0.25, 0.7)
+        ctrl2_y = mid_y + (final_y - mid_y) * random.uniform(0.65, 0.88) + arc * random.uniform(0.25, 0.7)
 
-        steps = max(12, min(45, int(dist / random.uniform(14.0, 24.0))))
+        steps = max(16, min(60, int(dist / random.uniform(11.0, 19.0))))
+        pause_step = random.randint(steps // 3, (2 * steps) // 3) if (dist > 260 and random.random() < 0.30) else -1
 
         for i in range(1, steps + 1):
             t = i / float(steps)
@@ -288,17 +290,23 @@ class HumanCursor:
             bx = self._bezier_point(start_x, ctrl1_x, ctrl2_x, final_x, t_eased)
             by = self._bezier_point(start_y, ctrl1_y, ctrl2_y, final_y, t_eased)
 
-            # Physiological hand micro-tremor (8-12 Hz frequency)
+            # Physiological hand micro-tremor
             if i < steps - 2:
-                bx += random.gauss(0, 0.9)
-                by += random.gauss(0, 0.9)
+                bx += random.gauss(0, 1.05)
+                by += random.gauss(0, 1.05)
 
             try:
                 await page.mouse.move(bx, by)
             except Exception:
                 pass
             self.x, self.y = bx, by
-            await asyncio.sleep(random.uniform(0.008, 0.022))
+            # Slightly slower at start/end, faster mid-sweep
+            base_dt = random.uniform(0.007, 0.019)
+            if t < 0.18 or t > 0.82:
+                base_dt *= random.uniform(1.15, 1.45)
+            await asyncio.sleep(base_dt)
+            if i == pause_step:
+                await asyncio.sleep(random.uniform(0.04, 0.11))
 
         self.x, self.y = final_x, final_y
         try:
@@ -308,76 +316,78 @@ class HumanCursor:
 
         # If we overshot, perform micro-correction back to the exact target
         if (final_x, final_y) != (target_x, target_y):
-            await asyncio.sleep(random.uniform(0.06, 0.14))
-            correction_steps = random.randint(4, 7)
+            await asyncio.sleep(random.uniform(0.05, 0.14))
+            correction_steps = random.randint(5, 8)
             for j in range(1, correction_steps + 1):
                 cj = j / float(correction_steps)
-                cx = final_x + (target_x - final_x) * cj + random.gauss(0, 0.4)
-                cy = final_y + (target_y - final_y) * cj + random.gauss(0, 0.4)
+                cx = final_x + (target_x - final_x) * cj + random.gauss(0, 0.45)
+                cy = final_y + (target_y - final_y) * cj + random.gauss(0, 0.45)
                 try:
                     await page.mouse.move(cx, cy)
                 except Exception:
                     pass
                 self.x, self.y = cx, cy
-                await asyncio.sleep(random.uniform(0.010, 0.020))
+                await asyncio.sleep(random.uniform(0.010, 0.022))
             self.x, self.y = target_x, target_y
             try:
                 await page.mouse.move(target_x, target_y)
             except Exception:
                 pass
 
-        await asyncio.sleep(random.uniform(0.04, 0.10))
+        await asyncio.sleep(random.uniform(0.04, 0.12))
+
+    async def micro_hover(self, page, duration_sec: float = 0.5) -> None:
+        """Small physiological jitter/breathing moves while hovering over an area."""
+        end_t = time.monotonic() + duration_sec
+        while time.monotonic() < end_t:
+            nx = max(15.0, min(1905.0, self.x + random.uniform(-4.5, 4.5)))
+            ny = max(15.0, min(1065.0, self.y + random.uniform(-3.5, 3.5)))
+            try:
+                await page.mouse.move(nx, ny)
+                self.x, self.y = nx, ny
+            except Exception:
+                pass
+            await asyncio.sleep(random.uniform(0.08, 0.20))
 
     async def click(self, page, locator, pre_wander: bool = True) -> bool:
-        """Hover naturally, dwell, press down (isTrusted: true), hold, and release.
-        Includes natural human approach waypoints, dwell jitter, and click physics."""
+        """Hover naturally, dwell with micro-tremor, press down (isTrusted: true), hold, and release."""
         try:
             box = await locator.bounding_box()
             if not box or box["width"] <= 0 or box["height"] <= 0:
                 await locator.click(timeout=2000)
                 return True
 
-            tgt_x = box["x"] + box["width"] * random.uniform(0.30, 0.70)
-            tgt_y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+            tgt_x = box["x"] + box["width"] * random.uniform(0.28, 0.72)
+            tgt_y = box["y"] + box["height"] * random.uniform(0.32, 0.68)
 
             # Natural approach waypoint: real humans don't move in a single straight vector
-            if pre_wander and math.hypot(tgt_x - self.x, tgt_y - self.y) > 140:
-                offset_x = random.choice([-1, 1]) * random.uniform(50, 120)
-                offset_y = random.choice([-1, 1]) * random.uniform(40, 90)
-                waypoint_x = max(80.0, min(1840.0, tgt_x + offset_x))
-                waypoint_y = max(80.0, min(1000.0, tgt_y + offset_y))
+            if pre_wander and math.hypot(tgt_x - self.x, tgt_y - self.y) > 120:
+                offset_x = random.choice([-1, 1]) * random.uniform(55, 140)
+                offset_y = random.choice([-1, 1]) * random.uniform(40, 100)
+                waypoint_x = max(60.0, min(1860.0, tgt_x + offset_x))
+                waypoint_y = max(60.0, min(1020.0, tgt_y + offset_y))
                 await self.move_to(page, waypoint_x, waypoint_y, overshoot=False)
-                await asyncio.sleep(random.uniform(0.12, 0.30))
+                await self.micro_hover(page, random.uniform(0.14, 0.32))
 
             # Move to target with natural overshoot enabled
             await self.move_to(page, tgt_x, tgt_y, overshoot=True)
 
-            # Dwell time on button with physiological hand tremor
-            dwell = random.uniform(0.16, 0.35)
-            await asyncio.sleep(dwell / 2.0)
-            try:
-                await page.mouse.move(tgt_x + random.choice([-1, 0, 1]), tgt_y + random.choice([-1, 0, 1]))
-            except Exception:
-                pass
-            await asyncio.sleep(dwell / 2.0)
+            # Dwell time on button with subtle hand tremor
+            await self.micro_hover(page, random.uniform(0.18, 0.38))
 
             # Genuine CDP pointer press down
             await page.mouse.down()
-            # Realistic click duration (humans hold button for 65 - 130ms)
-            await asyncio.sleep(random.uniform(0.065, 0.130))
+            # Realistic click duration (humans hold button for 70 - 145ms)
+            await asyncio.sleep(random.uniform(0.070, 0.145))
             await page.mouse.up()
 
-            # Post-click natural follow-through drift
-            post_drift_x = max(50.0, min(1870.0, tgt_x + random.uniform(-15, 15)))
-            post_drift_y = max(50.0, min(1030.0, tgt_y + random.uniform(-10, 10)))
-            await asyncio.sleep(random.uniform(0.08, 0.20))
-            try:
-                await page.mouse.move(post_drift_x, post_drift_y)
-                self.x, self.y = post_drift_x, post_drift_y
-            except Exception:
-                pass
+            # Smooth post-click natural follow-through drift
+            post_drift_x = max(50.0, min(1870.0, tgt_x + random.uniform(-35, 35)))
+            post_drift_y = max(50.0, min(1030.0, tgt_y + random.uniform(-25, 25)))
+            await asyncio.sleep(random.uniform(0.08, 0.22))
+            await self.move_to(page, post_drift_x, post_drift_y, overshoot=False)
 
-            await asyncio.sleep(random.uniform(0.10, 0.25))
+            await asyncio.sleep(random.uniform(0.10, 0.24))
             return True
         except Exception:
             try:
@@ -387,15 +397,20 @@ class HumanCursor:
                 return False
 
     async def type_text(self, page, locator, text: str) -> bool:
-        """Clicks input field and types with realistic human keystroke rhythm."""
+        """Clicks input field and types with realistic variable human keystroke cadence."""
         try:
             await self.click(page, locator, pre_wander=False)
-            await asyncio.sleep(random.uniform(0.18, 0.32))
+            await asyncio.sleep(random.uniform(0.18, 0.36))
             try:
-                await locator.press_sequentially(text, delay=random.randint(55, 110))
+                for ch in text:
+                    await locator.press_sequentially(ch, delay=0)
+                    dt = random.uniform(0.055, 0.135)
+                    if ch in (" ", ".", "@"):
+                        dt += random.uniform(0.04, 0.11)
+                    await asyncio.sleep(dt)
             except Exception:
                 await locator.fill(text)
-            await asyncio.sleep(random.uniform(0.15, 0.30))
+            await asyncio.sleep(random.uniform(0.18, 0.34))
             return True
         except Exception:
             try:
@@ -404,47 +419,93 @@ class HumanCursor:
             except Exception:
                 return False
 
-    async def ambient_wander(self, page) -> None:
-        """Simulate random natural human cursor exploration and subtle breathing drift."""
+    async def _sample_ui_points(self, page) -> list[tuple[float, float]]:
+        """Collect center/near points of visible non-destructive UI elements for realistic hover/scan."""
         try:
-            mode = random.random()
-            if mode < 0.50:
-                # Small natural drift (15 - 60px)
-                dx = random.uniform(-50, 50)
-                dy = random.uniform(-35, 35)
+            pts = await page.evaluate("""() => {
+                const out = [];
+                const els = document.querySelectorAll('button, a, input, video, canvas, h1, h2, h3, [role="button"]');
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width >= 20 && r.height >= 14 && r.left >= 20 && r.right <= 1900 && r.top >= 20 && r.bottom <= 1060) {
+                        const s = getComputedStyle(el);
+                        if (s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0') {
+                            out.push([r.left + r.width * 0.5, r.top + r.height * 0.5]);
+                        }
+                    }
+                    if (out.length >= 16) break;
+                }
+                return out;
+            }""")
+            return [(float(x), float(y)) for x, y in pts]
+        except Exception:
+            return []
+
+    async def ambient_wander(self, page, *, gentle: bool = False) -> None:
+        """Simulate natural human cursor exploration: UI scanning, micro-hovers, drifts, and gentle scroll."""
+        try:
+            if gentle:
+                dx = random.uniform(-35, 35)
+                dy = random.uniform(-25, 25)
                 tx = max(120.0, min(1800.0, self.x + dx))
                 ty = max(120.0, min(950.0, self.y + dy))
                 await self.move_to(page, tx, ty, overshoot=False)
-            elif mode < 0.85:
-                # Exploratory wander across natural page zones (preview, header, controls)
+                await self.micro_hover(page, random.uniform(0.20, 0.45))
+                return
+
+            mode = random.random()
+            if mode < 0.35:
+                # Hover/scan near an actual visible UI element (video box, controls, headings, links)
+                pts = await self._sample_ui_points(page)
+                if pts:
+                    ex, ey = random.choice(pts)
+                    tx = max(60.0, min(1860.0, ex + random.uniform(-30, 30)))
+                    ty = max(60.0, min(1020.0, ey + random.uniform(-20, 20)))
+                    await self.move_to(page, tx, ty, overshoot=True)
+                    await self.micro_hover(page, random.uniform(0.22, 0.55))
+                    return
+
+            if mode < 0.65:
+                # Natural medium drift with breathing micro-hover
+                dx = random.uniform(-90, 90)
+                dy = random.uniform(-65, 65)
+                tx = max(100.0, min(1820.0, self.x + dx))
+                ty = max(100.0, min(980.0, self.y + dy))
+                await self.move_to(page, tx, ty, overshoot=False)
+                await self.micro_hover(page, random.uniform(0.15, 0.40))
+            elif mode < 0.90:
+                # Broad exploratory sweep across natural page zones
                 target_zones = [
-                    (random.uniform(600, 1300), random.uniform(250, 650)),  # Video preview area
-                    (random.uniform(400, 900), random.uniform(680, 850)),   # Bottom controls area
-                    (random.uniform(700, 1200), random.uniform(100, 250)),  # Top header area
+                    (random.uniform(520, 1400), random.uniform(220, 660)),  # Center / video preview area
+                    (random.uniform(350, 1100), random.uniform(660, 890)),  # Lower controls / buttons area
+                    (random.uniform(620, 1300), random.uniform(90, 260)),   # Top heading area
+                    (random.uniform(220, 560), random.uniform(280, 640)),   # Left content margin
+                    (random.uniform(1350, 1700), random.uniform(280, 640)), # Right content margin
                 ]
                 tx, ty = random.choice(target_zones)
                 await self.move_to(page, tx, ty, overshoot=True)
+                await self.micro_hover(page, random.uniform(0.18, 0.45))
             else:
-                # Subtle mouse wheel scroll / nudge
-                scroll_delta = random.choice([-30, 30])
+                # Subtle mouse wheel scroll & settle back
+                scroll_delta = random.choice([-45, 45])
                 try:
                     await page.mouse.wheel(0, scroll_delta)
-                    await asyncio.sleep(random.uniform(0.1, 0.2))
+                    await asyncio.sleep(random.uniform(0.18, 0.35))
                     await page.mouse.wheel(0, -scroll_delta)
                 except Exception:
                     pass
         except Exception:
             pass
 
-    async def warmup(self, page, duration_sec: float = 3.0) -> None:
-        """Generates authentic human mouse event telemetry on entering a new page.
-        Produces multiple smooth exploratory curves, pauses, and micro-movements so that
-        bot-detection heuristics (reCAPTCHA, Akamai, Zoom telemetry) register genuine human entropy."""
+    async def warmup(self, page, duration_sec: float = 5.0) -> None:
+        """Generates dense authentic human mouse event telemetry on entering a new page.
+        Produces multiple smooth UI-aware exploratory curves, micro-hovers, and pauses so that
+        bot-detection heuristics (reCAPTCHA v3, Akamai, Zoom telemetry) register genuine human entropy."""
         end_time = time.monotonic() + duration_sec
-        log("🖱️ Simulating human mouse presence and exploratory movements...")
+        log(f"🖱️ Simulating human mouse presence and exploratory movements ({duration_sec:.1f}s)...")
         while time.monotonic() < end_time:
             await self.ambient_wander(page)
-            await asyncio.sleep(random.uniform(0.25, 0.65))
+            await asyncio.sleep(random.uniform(0.12, 0.38))
 
 
 human_cursor = HumanCursor()
@@ -1750,10 +1811,11 @@ async def click_join(context, page, btn, wait_sec: int = 25):
         pass
     try:
         async with context.expect_page(timeout=6000) as new_page_info:
-            try:
-                await btn.click(force=True, timeout=4000)
-            except Exception:
-                await btn.evaluate("b => b.click()")
+            if not await human_cursor.click(page, btn, pre_wander=False):
+                try:
+                    await btn.click(force=True, timeout=4000)
+                except Exception:
+                    await btn.evaluate("b => b.click()")
         await new_page_info.value
     except PWTimeout:
         pass  # same-tab redirect; handled by the URL scan below
@@ -1809,6 +1871,7 @@ async def click_browser_join(zp) -> bool:
             a_loc = frame.locator("a").filter(has_text=pat).first
             if await asyncio.wait_for(a_loc.count(), 2) > 0 and await asyncio.wait_for(a_loc.is_visible(), 2):
                 await a_loc.scroll_into_view_if_needed()
+                await a_loc.evaluate("el => el.dataset.hcClicked = '1'")
                 if await human_cursor.click(zp, a_loc):
                     log("Human-clicked 'Join from browser' (anchor)")
                     if await _wait_browser_join_nav(zp, url_before, wait_sec=6.0):
@@ -1819,7 +1882,10 @@ async def click_browser_join(zp) -> bool:
             try:
                 loc = frame.get_by_role(r, name=pat).first
                 if await asyncio.wait_for(loc.count(), 2) > 0 and await asyncio.wait_for(loc.is_visible(), 2):
+                    if await loc.evaluate("el => el.dataset.hcClicked === '1'"):
+                        continue
                     await loc.scroll_into_view_if_needed()
+                    await loc.evaluate("el => el.dataset.hcClicked = '1'")
                     if await human_cursor.click(zp, loc):
                         log(f"Human-clicked 'Join from browser' ({r})")
                         if await _wait_browser_join_nav(zp, url_before, wait_sec=6.0):
@@ -1827,14 +1893,16 @@ async def click_browser_join(zp) -> bool:
             except Exception:
                 continue
 
-    # Strategy 2: Selector-based human click (only if Strategy 1 failed to navigate)
+    # Strategy 2: Selector-based human click (only untried elements if Strategy 1 failed)
     for frame in zp.frames:
         try:
             links = frame.locator("a, button, [role='button']").filter(has_text=pat)
-            if await links.count() > 0:
-                l0 = links.first
-                if await l0.is_visible():
+            cnt = await links.count()
+            for idx in range(min(cnt, 4)):
+                l0 = links.nth(idx)
+                if await l0.is_visible() and not await l0.evaluate("el => el.dataset.hcClicked === '1'"):
                     await l0.scroll_into_view_if_needed()
+                    await l0.evaluate("el => el.dataset.hcClicked = '1'")
                     if await human_cursor.click(zp, l0):
                         log("Human-clicked 'Join from browser' (selector)")
                         if await _wait_browser_join_nav(zp, url_before, wait_sec=5.0):
@@ -2105,19 +2173,20 @@ async def to_web_client(context, zp):
     orig_url = LAST_ZOOM_URL or zp.url
     log(f"Preserving exact portal Zoom link (zero URL rewriting): {mask_url(orig_url)}")
     await asyncio.sleep(1)       # let the launch page finish initial render
-    await human_cursor.warmup(zp, duration_sec=random.uniform(2.2, 3.6))
+    await human_cursor.warmup(zp, duration_sec=random.uniform(4.5, 7.0))
 
-    # Dismiss the "Did not open Zoom Workplace app?" tooltip that can overlay buttons
+    # Dismiss any harmless overlay tooltip naturally without forced synthetic clicks
     for frame in zp.frames:
         try:
-            close_btns = frame.locator("button[aria-label*='close' i], button[aria-label*='dismiss' i], .close, [class*='close']")
+            close_btns = frame.locator("button[aria-label*='close' i], button[aria-label*='dismiss' i]")
             cnt = await close_btns.count()
-            for i in range(min(cnt, 3)):
+            for i in range(min(cnt, 2)):
                 b = close_btns.nth(i)
-                txt = (await b.inner_text(timeout=500) or "").strip().lower()
-                if txt not in ("leave", "end", "exit"):
-                    await b.click(force=True, timeout=500)
-                    await asyncio.sleep(0.3)
+                if await b.is_visible():
+                    txt = (await b.inner_text(timeout=500) or "").strip().lower()
+                    if txt not in ("leave", "end", "exit"):
+                        await human_cursor.click(zp, b, pre_wander=False)
+                        await asyncio.sleep(0.3)
         except Exception:
             pass
 
@@ -2305,12 +2374,12 @@ async def _wait_prejoin_ui_mounted(zp, timeout: float = 15.0) -> None:
 
 
 async def zoom_prejoin(zp) -> None:
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 75
     clicked_join = False
     step.record("Zoom Pre-Join", "⚙️", "Handling pre-join prompts (name entry, mic mute verification)")
-    # Wait until React pre-join screen is actually mounted so bot telemetry receives full warmup
+    # Wait until React pre-join screen is actually mounted, then generate rich UI-aware human mouse entropy
     await _wait_prejoin_ui_mounted(zp, timeout=15.0)
-    await human_cursor.warmup(zp, duration_sec=random.uniform(3.5, 5.2))
+    await human_cursor.warmup(zp, duration_sec=random.uniform(8.0, 12.0))
 
     while time.monotonic() < deadline:
         if await in_meeting(zp):
@@ -2360,17 +2429,18 @@ async def zoom_prejoin(zp) -> None:
             except Exception:
                 pass
 
-        # Active subtle human exploration before clicking Join (avoid long dead freeze)
-        for _ in range(random.randint(2, 3)):
+        # Extended natural UI scanning & subtle movements before hovering and clicking Join
+        explore_end = time.monotonic() + random.uniform(2.5, 4.2)
+        while time.monotonic() < explore_end:
             await human_cursor.ambient_wander(zp)
-            await asyncio.sleep(random.uniform(0.6, 1.1))
+            await asyncio.sleep(random.uniform(0.25, 0.55))
 
         if await click_prejoin_join(zp):
             clicked_join = True
             step.record("Zoom Pre-Join", "🚀", "Clicked Zoom pre-join 'Join' button")
             for _ in range(12):
-                await human_cursor.ambient_wander(zp)
-                await asyncio.sleep(1)
+                await human_cursor.ambient_wander(zp, gentle=True)
+                await asyncio.sleep(0.8)
                 if await in_meeting(zp) or await on_signin_page(zp):
                     return
             break  # Crucial: NEVER click Join a second time (re-clicking invalidates attendee token)
@@ -3243,7 +3313,7 @@ async def main() -> int:
         media.start()
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-04c (2-step Zoom Continue/Next sign-in + anchor-first join)")
+        log("Recorder build 2026-12-05a (UI-aware human mouse engine + extended pre-join telemetry)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
@@ -3282,8 +3352,12 @@ async def main() -> int:
             else:
                 log("popup_guard.js not found; skipping in-page popup guard")
 
-            # --- Block desktop-app zoommtg:// protocol loop ----------------
+            # --- Minimal chrome.runtime + desktop-app zoommtg:// protocol blocker ---
             await context.add_init_script("""
+                try {
+                    if (!window.chrome) window.chrome = {};
+                    if (!window.chrome.runtime) window.chrome.runtime = {};
+                } catch (e) {}
                 const _open=window.open;window.open=(u,...a)=>(u&&/^zoom(mtg|us)?:/i.test(String(u))?null:_open.call(window,u,...a));
             """)
 
