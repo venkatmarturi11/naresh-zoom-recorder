@@ -38,7 +38,7 @@ echo "[entrypoint] Starting Cloudflare Quick Tunnel for noVNC (zero-config)..."
 
 # Poll briefly (up to 15s) for the trycloudflare.com URL; retries continue in background on 429
 for i in $(seq 1 15); do
-    QUICK_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log 2>/dev/null | head -n 1 || true)
+    QUICK_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log 2>/dev/null | grep -vE '^https://api\.trycloudflare\.com$' | head -n 1 || true)
     if [ -n "$QUICK_URL" ]; then
         FULL_VNC_URL="${QUICK_URL}/vnc.html?autoconnect=true&resize=scale"
         echo "[entrypoint] 🔗 Quick Tunnel noVNC URL: ${FULL_VNC_URL}"

@@ -189,7 +189,9 @@ def _get_vnc_url() -> str:
         vnc_txt = Path("/out/vnc_url.txt")
         if vnc_txt.exists() and vnc_txt.stat().st_size > 0:
             url = vnc_txt.read_text(encoding="utf-8").strip()
-            if url and ("trycloudflare.com" in url or ("http" in url and "127.0.0.1" not in url and "localhost" not in url)):
+            if url and "api.trycloudflare.com" not in url and (
+                "trycloudflare.com" in url or ("http" in url and "127.0.0.1" not in url and "localhost" not in url)
+            ):
                 VNC_PUBLIC_URL = url
                 return url
     except Exception:
@@ -199,7 +201,7 @@ def _get_vnc_url() -> str:
         try:
             if log_candidate.exists():
                 text = log_candidate.read_text(encoding="utf-8", errors="ignore")
-                m = re.search(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', text)
+                m = re.search(r'https://(?!api\.)[a-zA-Z0-9-]+\.trycloudflare\.com', text)
                 if m:
                     url = m.group(0) + "/vnc.html?autoconnect=true&resize=scale"
                     VNC_PUBLIC_URL = url
@@ -1053,9 +1055,9 @@ class FFmpegRecorder:
 
     def stop(self) -> None:
         self._stop_evt.set()
-        self._graceful_stop(self.proc)
         if self._thread:
             self._thread.join(timeout=5)
+        self._graceful_stop(self.proc)
         self._finalize()
 
     def _finalize(self) -> None:
@@ -2098,9 +2100,13 @@ async def zoom_signin(zp) -> bool:
 
         log("Submitted Zoom sign-in credentials; waiting for meeting return...")
         await asyncio.sleep(4)
-        # If sign-in opened a second tab that stayed signed in while original tab waits, refresh meeting if needed
+        # If sign-in opened a second tab that stayed signed in while original tab waits, finish joining there
         if target_pg != zp and not target_pg.is_closed():
-            if await is_meeting_admitted(target_pg) or await is_real_prejoin(target_pg):
+            if await is_meeting_admitted(target_pg):
+                return True
+            if await is_real_prejoin(target_pg):
+                await click_prejoin_join(target_pg)
+                await asyncio.sleep(3)
                 return True
         if await is_real_prejoin(zp) and not await is_meeting_admitted(zp):
             await click_prejoin_join(zp)
@@ -2502,13 +2508,14 @@ async def in_meeting(zp) -> bool:
     return await is_meeting_admitted(zp)
 
 
-async def wait_in_meeting(zp, max_wait: int = 0) -> None:
+async def wait_in_meeting(zp, max_wait: int = 0):
     """
     Wait through pre-join, waiting room, or human verification prompt.
     If human interaction is required (bot challenge, CAPTCHA, sign-in wall),
     keeps VNC and browser active, alerts Telegram with VNC link, and waits
     up to MANUAL_JOIN_WAIT_SEC for the user to complete verification.
     Recording begins ONLY once true meeting admission is confirmed.
+    Returns the admitted Zoom Page.
     """
     if not max_wait:
         max_wait = MANUAL_JOIN_WAIT_SEC
@@ -2524,6 +2531,13 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
     step.record("Meeting Admission", "⏳", f"Verifying Zoom meeting admission (timeout: {max_wait}s)...")
 
     while time.monotonic() < deadline:
+        if zp.is_closed():
+            alive = [p for p in zp.context.pages if not p.is_closed() and _is_zoom_host(p.url)]
+            if alive:
+                zp = alive[-1]
+            else:
+                raise RuntimeError("Zoom tab was closed before meeting admission")
+
         text = await page_text(zp)
 
         if END_RE.search(text):
@@ -2534,14 +2548,24 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
             await notify_photo(zp, "⚠️ Zoom dropped to the generic Join Meeting page")
             raise RuntimeError("Zoom did not accept the meeting link (generic Join Meeting page)")
 
-        # Check if meeting admission is confirmed
-        if await is_meeting_admitted(zp):
+        # Check if meeting admission is confirmed on zp or a newly opened Zoom tab
+        admitted_pg = None
+        for p in [zp] + [c for c in zp.context.pages if c != zp and not c.is_closed() and _is_zoom_host(c.url)]:
+            try:
+                if await is_meeting_admitted(p):
+                    admitted_pg = p
+                    break
+            except Exception:
+                continue
+
+        if admitted_pg is not None:
+            zp = admitted_pg
             stable += 1
             if stable >= 2:  # must hold for two consecutive checks
                 step.record("Meeting Admission", "✅", "Confirmed inside Zoom meeting! Ready to record")
                 log("✅ [Meeting State] Confirmed inside Zoom meeting! Admission verified.")
                 await notify("✅ Confirmed inside Zoom meeting - starting 1080p recording")
-                return
+                return zp
             await asyncio.sleep(1.5)
             continue
         stable = 0
@@ -2551,7 +2575,21 @@ async def wait_in_meeting(zp, max_wait: int = 0) -> None:
         is_bot_wall = bool(re.search(r"(automated bots?|bots? aren't allowed|\bbot\b)", text, re.I))
         is_signin_wall = await on_signin_page(zp) or re.search(r"sign-?in|sign-?up|register|login", url_lower)
         is_waiting_room = bool(WAITING_ROOM_RE.search(text))
-        is_captcha = "recaptcha" in text.lower() or "challenge" in text.lower()
+        text_no_footer = re.sub(r"protected\s+by\s+recaptcha", "", text, flags=re.I)
+        has_recaptcha_frame = False
+        for frame in zp.frames:
+            furl = (frame.url or "").lower()
+            if "recaptcha" in furl and "bframe" in furl:
+                try:
+                    if await frame.locator("body").is_visible():
+                        has_recaptcha_frame = True
+                        break
+                except Exception:
+                    pass
+        is_captcha = has_recaptcha_frame or bool(re.search(
+            r"(i'?m not a robot|verify (that )?you are human|complete (the )?captcha|security verification|\brecaptcha\b)",
+            text_no_footer, re.I,
+        ))
 
         needs_human = is_bot_wall or is_signin_wall or is_waiting_room or is_captcha
 
@@ -3003,13 +3041,13 @@ async def manual_wait_for_meeting(context, timeout: int, vnc_already_sent: bool 
             except Exception:
                 continue
 
-        elapsed = time.monotonic() - (deadline - timeout)
         if time.monotonic() - last_log >= 30:
             last_log = time.monotonic()
             remaining = int(deadline - time.monotonic())
             vnc_url = _get_vnc_url()
+            vnc_info = f" | Remote Desktop: {vnc_url}" if vnc_url else ""
             tabs = len(context.pages)
-            log(f"⏳ Manual mode: waiting for meeting join ({remaining}s left, {tabs} tabs open)")
+            log(f"⏳ Manual mode: waiting for meeting join ({remaining}s left, {tabs} tabs open{vnc_info})")
 
         await asyncio.sleep(2)
 
@@ -3225,9 +3263,20 @@ async def main() -> int:
 
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
+
+    def _on_shutdown_signal(sig_num):
+        log(f"🛑 Received {signal.Signals(sig_num).name}; stopping recording gracefully...")
+        for s in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.remove_signal_handler(s)
+            except Exception:
+                pass
+        if task:
+            task.cancel()
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
-            loop.add_signal_handler(sig, task.cancel)
+            loop.add_signal_handler(sig, _on_shutdown_signal, sig)
         except (NotImplementedError, RuntimeError):
             pass
 
@@ -3426,7 +3475,7 @@ async def main() -> int:
 
                     zoom_page = await to_web_client(context, zoom_page)
                     await zoom_prejoin(zoom_page)
-                    await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
+                    zoom_page = await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
                     await join_audio(zoom_page)
                     dismiss_browser_prompt()
                     await set_clean_presentation_view(zoom_page, settle_fullscreen=True)

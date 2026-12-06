@@ -182,6 +182,7 @@ jobs:
             out/*.md
             out/*.txt
             out/*.log
+            !out/zoom_cookies.txt
             /tmp/*.log
           retention-days: 7
           if-no-files-found: ignore
