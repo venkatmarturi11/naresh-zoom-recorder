@@ -56,7 +56,8 @@ jobs:
       - name: Pull pre-built image
         run: docker pull -q "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
 
-      - name: Record class, enable remote desktop & upload to Telegram
+      - name: 1. Start recorder & portal login
+        id: s1
         env:
           PORTAL_URL: ${{ secrets.PORTAL_URL }}
           PORTAL_USER: ${{ secrets.PORTAL_USER }}
@@ -100,7 +101,62 @@ jobs:
             echo "" >> out/step_summary.md
           fi
 
-          docker run --rm --init --shm-size=2g \
+          cat > "$RUNNER_TEMP/watch_stage.sh" << 'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          TARGETS="$1"
+          ALT="${2:-}"
+          LOG_STATE="${RUNNER_TEMP}/log_line"
+          CUR_LOG="${RUNNER_TEMP}/cur.log"
+          seen=$(cat "$LOG_STATE" 2>/dev/null || echo 0)
+          flush_logs() {
+            docker logs zoom-recorder > "$CUR_LOG" 2>&1 || true
+            local total
+            total=$(wc -l < "$CUR_LOG" 2>/dev/null || echo 0)
+            if [ "$total" -gt "$seen" ]; then
+              sed -n "$((seen + 1)),${total}p" "$CUR_LOG"
+              seen="$total"
+              echo "$seen" > "$LOG_STATE"
+            fi
+          }
+          while true; do
+            flush_logs
+            if [ "$TARGETS" != "__exit__" ]; then
+              IFS=',' read -ra STGS <<< "$TARGETS"
+              for st in "${STGS[@]}"; do
+                if [ -f "out/.stage_${st}" ]; then
+                  echo "stage=${st}" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              done
+            fi
+            if [ -n "$ALT" ] && [ -f "out/.stage_${ALT}" ]; then
+              echo "stage=${ALT}" >> "$GITHUB_OUTPUT"
+              echo "problem=true" >> "$GITHUB_OUTPUT"
+              msg=$(head -n 1 "out/.stage_${ALT}" 2>/dev/null || echo "Problem occurred")
+              echo "::warning::${msg}"
+              exit 0
+            fi
+            running=$(docker inspect -f '{{.State.Running}}' zoom-recorder 2>/dev/null || echo "false")
+            if [ "$running" != "true" ]; then
+              flush_logs
+              ec=$(docker inspect -f '{{.State.ExitCode}}' zoom-recorder 2>/dev/null || echo 1)
+              echo "exited=true" >> "$GITHUB_OUTPUT"
+              echo "exit_code=${ec}" >> "$GITHUB_OUTPUT"
+              if [ "$ec" -ne 0 ]; then
+                echo "Process completed with exit code ${ec}."
+                exit "$ec"
+              fi
+              exit 0
+            fi
+            sleep 2
+          done
+          EOF
+          chmod +x "$RUNNER_TEMP/watch_stage.sh"
+          echo 0 > "$RUNNER_TEMP/log_line"
+
+          docker rm -f zoom-recorder >/dev/null 2>&1 || true
+          docker run -d --name zoom-recorder --init --shm-size=2g \
             -p 127.0.0.1:6080:6080 \
             -v "$PWD/out:/out" \
             -e RECORD_PATH=/out/class_recording.mp4 \
@@ -116,6 +172,33 @@ jobs:
             -e CF_TUNNEL_TOKEN -e VNC_PASSWORD -e VNC_PUBLIC_URL -e MANUAL_JOIN_WAIT_SEC -e MANUAL_MODE \
             "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
 
+          "$RUNNER_TEMP/watch_stage.sh" "portal_ready,join_clicked,preflight_done"
+
+      - name: 2. Wait & click Join button
+        id: s2
+        if: success() && steps.s1.outputs.exited != 'true' && steps.s1.outputs.stage != 'preflight_done'
+        run: "$RUNNER_TEMP/watch_stage.sh" "join_clicked,preflight_done"
+
+      - name: 3. Enter Zoom meeting
+        id: s3
+        if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done'
+        run: "$RUNNER_TEMP/watch_stage.sh" "in_meeting" "problem"
+
+      - name: 4. Problem occurred — waiting for VNC / sign-in
+        id: s4
+        if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s3.outputs.problem == 'true'
+        run: "$RUNNER_TEMP/watch_stage.sh" "in_meeting"
+
+      - name: 5. Record class & sent image to Telegram
+        id: s5
+        if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s4.outputs.exited != 'true'
+        run: "$RUNNER_TEMP/watch_stage.sh" "uploading,done"
+
+      - name: 6. Upload recording to Telegram
+        id: s6
+        if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s4.outputs.exited != 'true' && steps.s5.outputs.exited != 'true'
+        run: "$RUNNER_TEMP/watch_stage.sh" "__exit__"
+
       - name: Finalize & Upload Recording if Cancelled or Interrupted
         if: always()
         env:
@@ -126,8 +209,13 @@ jobs:
           CLASS_KEYWORD: ${{ inputs.class_keyword || vars.CLASS_KEYWORD || 'React JS' }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
-          # Ensure any lingering container stops gracefully so MKV segments flush cleanly
+          # Ensure container stops gracefully so MKV segments flush cleanly
+          docker stop -t 8 zoom-recorder >/dev/null 2>&1 || true
           docker ps -q --filter "ancestor=$IMAGE" | xargs -r docker stop -t 8 || true
+          if docker ps -a --format '{{.Names}}' | grep -qx 'zoom-recorder'; then
+            docker logs zoom-recorder > out/recorder.log 2>&1 || true
+            docker rm -f zoom-recorder >/dev/null 2>&1 || true
+          fi
 
           if [ -f out/.telegram_uploaded ]; then
             echo "Recording already uploaded to Telegram during main step."

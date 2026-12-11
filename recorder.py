@@ -794,17 +794,72 @@ def note_navigation(url: str) -> None:
         pass
 
 
+def _url_has_token(url: str) -> bool:
+    return bool(url and re.search(r"[?&](?:tk|zak|pwd)=", url, re.I))
+
+
 def remember_meeting_url(url: str) -> None:
     """Keep the fullest (most parameter/token-carrying) real meeting link we see."""
     global MEETING_URL
     if not url or SIGNIN_URL_RE.search(url) or make_web_client_url(url) is None:
         return
+    curr_has_tok = _url_has_token(MEETING_URL)
+    new_has_tok = _url_has_token(url)
+    if curr_has_tok and not new_has_tok:
+        return
     curr_q = len(urllib.parse.urlparse(MEETING_URL).query) if MEETING_URL else -1
     new_q = len(urllib.parse.urlparse(url).query)
     # Always keep the fullest link with tokens (tk=, pwd=, etc.) so no signin/register is needed
-    if not MEETING_URL or new_q > curr_q or ("tk=" in url and "tk=" not in MEETING_URL):
+    if not MEETING_URL or (new_has_tok and not curr_has_tok) or new_q > curr_q:
         MEETING_URL = url
+        try:
+            Path("/tmp/zoom_meeting_url.txt").write_text(url, encoding="utf-8")
+        except Exception:
+            pass
         log(f"Remembered full meeting link ({new_q} query chars): {mask_url(url)}")
+
+
+def get_remembered_meeting_url(fallback: str = "") -> str:
+    """Return the fullest saved Zoom meeting link (memory -> /tmp fallback -> LAST_ZOOM_URL)."""
+    global MEETING_URL
+    if not MEETING_URL:
+        try:
+            p = Path("/tmp/zoom_meeting_url.txt")
+            if p.exists():
+                val = p.read_text(encoding="utf-8").strip()
+                if val and _is_zoom_host(val):
+                    MEETING_URL = val
+        except Exception:
+            pass
+    if MEETING_URL and LAST_ZOOM_URL:
+        return MEETING_URL if (_url_has_token(MEETING_URL) or not _url_has_token(LAST_ZOOM_URL)) else LAST_ZOOM_URL
+    return MEETING_URL or LAST_ZOOM_URL or fallback
+
+
+def _stage_file(name: str) -> Path:
+    return Path(RECORD_PATH).parent / f".stage_{name}"
+
+
+def set_stage(name: str, detail: str = "") -> None:
+    """Write a lightweight milestone marker in /out for live GitHub Actions / mobile status."""
+    try:
+        p = _stage_file(name)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text((detail or "ok").strip() + "\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def clear_stage(name: str) -> None:
+    try:
+        _stage_file(name).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def clear_all_stages() -> None:
+    for s in ("started", "portal_ready", "join_clicked", "in_meeting", "problem", "recording", "uploading", "done", "preflight_done"):
+        clear_stage(s)
 
 
 # --------------------------------------------------------------------------
@@ -1817,11 +1872,17 @@ async def click_join(context, page, btn, wait_sec: int = 25):
     except Exception:
         pass
     try:
+        await btn.scroll_into_view_if_needed()
+        await human_cursor.ambient_wander(page)
+    except Exception:
+        pass
+    try:
         async with context.expect_page(timeout=6000) as new_page_info:
-            try:
-                await btn.click(force=True, timeout=4000)
-            except Exception:
-                await btn.evaluate("b => b.click()")
+            if not await human_cursor.click(page, btn, pre_wander=True):
+                try:
+                    await btn.click(force=True, timeout=4000)
+                except Exception:
+                    await btn.evaluate("b => b.click()")
         await new_page_info.value
     except PWTimeout:
         pass  # same-tab redirect; handled by the URL scan below
@@ -1829,13 +1890,25 @@ async def click_join(context, page, btn, wait_sec: int = 25):
         pass
 
     end = time.monotonic() + wait_sec
+    last_wander = 0.0
     while time.monotonic() < end:
         for p in context.pages:
             if _is_zoom_host(p.url):
                 global LAST_ZOOM_URL
                 LAST_ZOOM_URL = p.url
+                remember_meeting_url(p.url)
                 log(f"Captured Zoom URL: {mask_url(p.url)}")
+                try:
+                    await human_cursor.ambient_wander(p)
+                except Exception:
+                    pass
                 return p
+        if time.monotonic() - last_wander >= 2.0:
+            last_wander = time.monotonic()
+            try:
+                await human_cursor.ambient_wander(page)
+            except Exception:
+                pass
         await asyncio.sleep(0.5)
 
     for p in list(context.pages):
@@ -1903,6 +1976,7 @@ async def click_browser_join(zp) -> bool:
             return null;
         }""")
         if wc_url and _is_zoom_host(wc_url):
+            remember_meeting_url(wc_url)
             log(f"Extracted web client URL from page: {mask_url(wc_url)}")
             await zp.goto(wc_url, wait_until="commit", timeout=15000)
             await asyncio.sleep(2)
@@ -1965,6 +2039,7 @@ async def browser_join_href(zp) -> str | None:
                 if href.startswith("/"):
                     href = urllib.parse.urljoin(zp.url, href)
                 if href.startswith("http") and _is_zoom_host(href):
+                    remember_meeting_url(href)
                     return href
         except Exception:
             continue
@@ -1983,6 +2058,29 @@ async def _has_webclient(context, zp):
             if "/wc/" in f.url and not SIGNIN_URL_RE.search(f.url) and not is_generic_join_page(p):
                 return p
     return None
+
+
+async def _recover_meeting_link(zp, reason: str, attempts_used: int = 0) -> bool:
+    """Restore the remembered full meeting link if Zoom drops to a generic Join page or loses tokens."""
+    candidates: list[str] = []
+    for raw in (MEETING_URL, LAST_ZOOM_URL):
+        if raw and _is_zoom_host(raw) and raw not in candidates:
+            candidates.append(raw)
+    for wc in make_web_client_urls(MEETING_URL or LAST_ZOOM_URL):
+        if wc not in candidates:
+            candidates.append(wc)
+    if not candidates or attempts_used >= len(candidates):
+        return False
+    target = candidates[attempts_used]
+    log(f"🔄 {reason}; restoring remembered full meeting link ({attempts_used + 1}/{len(candidates)}): {mask_url(target)}")
+    try:
+        await zp.goto(target, wait_until="domcontentloaded", timeout=20000)
+        await asyncio.sleep(2.5)
+        await human_cursor.ambient_wander(zp)
+        return True
+    except Exception as e:
+        log(f"Link recovery navigation hiccup ({type(e).__name__})")
+        return False
 
 
 async def recover_from_signin(zp, attempt: int) -> bool:
@@ -2167,7 +2265,7 @@ async def to_web_client(context, zp):
     reloads = 0
     dismiss_browser_prompt()
 
-    orig_url = LAST_ZOOM_URL or zp.url
+    orig_url = get_remembered_meeting_url(zp.url)
     log(f"Preserving exact portal Zoom link (zero URL rewriting): {mask_url(orig_url)}")
     await asyncio.sleep(1)       # let the launch page finish initial render
     await human_cursor.warmup(zp, duration_sec=random.uniform(2.2, 3.6))
@@ -2196,9 +2294,10 @@ async def to_web_client(context, zp):
             except Exception:
                 pass
             if is_generic_join_page(zp):
-                log("Zoom showed generic 'Join Meeting' page; reopening exact portal link")
+                restore_url = get_remembered_meeting_url(orig_url)
+                log(f"Zoom showed generic 'Join Meeting' page; reopening saved link: {mask_url(restore_url)}")
                 try:
-                    await zp.goto(orig_url, wait_until="domcontentloaded")
+                    await zp.goto(restore_url, wait_until="domcontentloaded")
                 except Exception:
                     pass
                 clicks, last_click = 0, 0.0
@@ -2259,7 +2358,7 @@ async def to_web_client(context, zp):
 
         # Direct web client URL fallback: preserves attendee tk and pwd parameters
         if clicks >= 1 and time.monotonic() - last_click > 10:
-            direct_urls = make_web_client_urls(orig_url or zp.url)
+            direct_urls = make_web_client_urls(get_remembered_meeting_url(orig_url or zp.url))
             if direct_urls:
                 target = direct_urls[0]
                 log(f"Opening direct web client URL (preserved tokens): {mask_url(target)}")
@@ -2276,9 +2375,10 @@ async def to_web_client(context, zp):
 
         # If 30s elapsed without transition, reload the exact registered portal link
         if clicks >= 2 and time.monotonic() - last_click > 30:
-            log("Reloading original registered portal Zoom link...")
+            reload_url = LAST_ZOOM_URL or get_remembered_meeting_url(orig_url)
+            log(f"Reloading saved portal Zoom link: {mask_url(reload_url)}")
             try:
-                await zp.goto(orig_url, wait_until="domcontentloaded")
+                await zp.goto(reload_url, wait_until="domcontentloaded")
             except Exception:
                 pass
             clicks = 0
@@ -2352,6 +2452,7 @@ async def click_prejoin_join(zp) -> bool:
 async def zoom_prejoin(zp) -> None:
     deadline = time.monotonic() + 60
     clicked_join = False
+    recoveries = 0
     step.record("Zoom Pre-Join", "⚙️", "Handling pre-join prompts (name entry, mic mute verification)")
     # Authentic human warm-up on entering pre-join: look around preview, move cursor naturally
     await human_cursor.warmup(zp, duration_sec=random.uniform(3.0, 4.5))
@@ -2363,6 +2464,9 @@ async def zoom_prejoin(zp) -> None:
         if await on_signin_page(zp):
             break  # wait_in_meeting reports / handles it
         if is_generic_join_page(zp):
+            if recoveries < 2 and await _recover_meeting_link(zp, "Pre-join dropped to generic Join page", recoveries):
+                recoveries += 1
+                continue
             break  # wait_in_meeting reports it
         if not await is_real_prejoin(zp):
             await human_cursor.ambient_wander(zp)
@@ -2565,6 +2669,7 @@ async def wait_in_meeting(zp, max_wait: int = 0):
     human_interaction_notified = False
     vnc_url_sent = False
     auto_signin_tried = False
+    link_recoveries = 0
     stable = 0
 
     step.record("Meeting Admission", "⏳", f"Verifying Zoom meeting admission (timeout: {max_wait}s)...")
@@ -2575,6 +2680,17 @@ async def wait_in_meeting(zp, max_wait: int = 0):
             if alive:
                 zp = alive[-1]
             else:
+                # Reopen saved meeting link in a fresh tab if Zoom closed all tabs unexpectedly
+                saved = get_remembered_meeting_url()
+                if saved and link_recoveries < 2:
+                    link_recoveries += 1
+                    try:
+                        zp = await zp.context.new_page()
+                        await zp.goto(saved, wait_until="domcontentloaded", timeout=20000)
+                        log(f"🔄 Zoom tab closed unexpectedly; restored saved link: {mask_url(saved)}")
+                        continue
+                    except Exception:
+                        pass
                 raise RuntimeError("Zoom tab was closed before meeting admission")
 
         text = await page_text(zp)
@@ -2584,6 +2700,10 @@ async def wait_in_meeting(zp, max_wait: int = 0):
             raise RuntimeError("Meeting ended before the recording could start")
 
         if is_generic_join_page(zp):
+            if link_recoveries < 2 and await _recover_meeting_link(zp, "Zoom dropped to generic Join page", link_recoveries):
+                link_recoveries += 1
+                continue
+            set_stage("problem", "Zoom dropped to generic Join Meeting page")
             await notify_photo(zp, "⚠️ Zoom dropped to the generic Join Meeting page")
             raise RuntimeError("Zoom did not accept the meeting link (generic Join Meeting page)")
 
@@ -2601,6 +2721,8 @@ async def wait_in_meeting(zp, max_wait: int = 0):
             zp = admitted_pg
             stable += 1
             if stable >= 2:  # must hold for two consecutive checks
+                clear_stage("problem")
+                set_stage("in_meeting")
                 step.record("Meeting Admission", "✅", "Confirmed inside Zoom meeting! Ready to record")
                 log("✅ [Meeting State] Confirmed inside Zoom meeting! Admission verified.")
                 await notify("✅ Confirmed inside Zoom meeting - starting 1080p recording")
@@ -2669,6 +2791,7 @@ async def wait_in_meeting(zp, max_wait: int = 0):
 
             log(f"⚠️ [Meeting State] Human interaction required: {reason}")
             log(f"🖥️ Remote Desktop available at: {vnc_disp}")
+            set_stage("problem", f"{reason} | {vnc_disp}")
             step.record("Human Interaction", "⚠️", f"{reason}. Connect via Remote Desktop: {vnc_disp}")
 
             alert_msg = (
@@ -3327,10 +3450,13 @@ async def main() -> int:
     zoom_active = asyncio.Event()
 
     try:
+        clear_all_stages()
         media.start()
+        set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-11a (known-good 11-26h join flow + non-OAuth zoom_signin + X11 screenshot fallback)")
+        log("Recorder build 2026-12-11b (portal-to-Zoom human mouse + full link recovery + live milestones)")
+        await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
@@ -3451,6 +3577,8 @@ async def main() -> int:
                         except Exception:
                             pass
                         step.record("Portal Opened", "🌐", "Portal loaded — log in and join class manually")
+                    set_stage("portal_ready")
+                    set_stage("join_clicked")
 
                     # Wait actively for Quick Tunnel URL (up to 40 seconds)
                     log("⏳ Waiting for Remote Desktop public tunnel URL...")
@@ -3484,12 +3612,14 @@ async def main() -> int:
                         vnc_already_sent=vnc_url_sent
                     )
                     zoom_active.set()
+                    set_stage("in_meeting")
 
                     await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
                     await notify_photo(zoom_page, "📸 You're in the meeting — recording starts now")
 
                     grab_region = await get_ffmpeg_grab_region(zoom_page)
                     recorder.start(grab_region=grab_region)
+                    set_stage("recording")
                     started = time.monotonic()
                     step.record("1080p Recording", "🎥", f"Recording Zoom tab only (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
                     await notify("✅ Meeting detected & recording started (manual mode)")
@@ -3503,18 +3633,23 @@ async def main() -> int:
                     # ===== AUTOMATED MODE: existing bot-driven flow =====
                     await login(page)
                     await open_todays_classes(page, first_time=True)
+                    set_stage("portal_ready")
                     zoom_page = await wait_and_join(context, page)
 
                     if zoom_page is None:
+                        set_stage("preflight_done")
                         step.record("Run Result", "✅", "Pre-flight verification completed successfully. No recording required.")
                         return 0
 
+                    set_stage("join_clicked")
+                    await notify(f"🎯 Clicked Join button for '{ACTIVE_CLASS_TITLE}' — opening Zoom...")
                     zoom_active.set()
                     await zoom_page.bring_to_front()
 
                     zoom_page = await to_web_client(context, zoom_page)
                     await zoom_prejoin(zoom_page)
                     zoom_page = await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
+                    set_stage("in_meeting")
                     await join_audio(zoom_page)
                     dismiss_browser_prompt()
                     await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
@@ -3522,6 +3657,7 @@ async def main() -> int:
 
                     grab_region = await get_ffmpeg_grab_region(zoom_page)
                     recorder.start(grab_region=grab_region)
+                    set_stage("recording")
                     started = time.monotonic()
                     step.record("1080p Recording", "🎥", f"Recording Zoom tab only (1080p @ 30fps) for '{ACTIVE_CLASS_TITLE}'")
                     await notify("✅ Joined class & started 1080p recording")
@@ -3534,6 +3670,7 @@ async def main() -> int:
                 raise
             except Exception as e:
                 error = f"{type(e).__name__}: {e}"
+                set_stage("problem", redact(error)[:120])
                 step.record("Run Error", "❌", f"Error: {redact(error)[:100]}")
                 log(f"Error: {redact(error)[:300]}")
                 await notify(f"⚠️ Alert: {error}")
@@ -3564,6 +3701,7 @@ async def main() -> int:
         size_mb = out.stat().st_size / (1024 * 1024)
         dur_str = f"{int(dur // 60)}m {int(dur % 60)}s"
         step.record("Video Processing", "✅", f"Faststart MP4 ready: {size_mb:.1f} MB (Duration: {dur_str})")
+        set_stage("uploading")
         try:
             await upload_to_telegram(str(out))
         except Exception as e:
@@ -3575,6 +3713,7 @@ async def main() -> int:
             (out.parent / ".telegram_uploaded").write_text("ok\n", encoding="utf-8")
         except Exception:
             pass
+        set_stage("done")
         step.record("Telegram Upload", "✅", "Uploaded recording to Telegram successfully!")
         await notify("✅ Uploaded recording to Telegram")
     else:
