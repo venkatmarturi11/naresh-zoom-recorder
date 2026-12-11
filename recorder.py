@@ -901,17 +901,20 @@ class MediaStack:
                     break
                 time.sleep(0.5)
 
-        sh([
-            "pactl", "load-module", "module-null-sink",
-            f"sink_name={SINK}", f"sink_properties=device.description={SINK}",
-        ])
+        sinks = sh(["pactl", "list", "short", "sinks"]).stdout
+        if SINK not in sinks:
+            sh([
+                "pactl", "load-module", "module-null-sink",
+                f"sink_name={SINK}", f"sink_properties=device.description={SINK}",
+            ])
         sh(["pactl", "set-default-sink", SINK])
 
         try:
-            sh([
-                "pactl", "load-module", "module-null-sink",
-                "sink_name=VirtualMic", "sink_properties=device.description=VirtualMic",
-            ])
+            if "VirtualMic" not in sinks:
+                sh([
+                    "pactl", "load-module", "module-null-sink",
+                    "sink_name=VirtualMic", "sink_properties=device.description=VirtualMic",
+                ])
             sh(["pactl", "set-default-source", "VirtualMic.monitor"])
         except Exception:
             pass
@@ -1079,7 +1082,7 @@ class FFmpegRecorder:
     def _finalize(self) -> None:
         """Concatenate MKV segments and remux to a single MP4."""
         valid = [s for s in self._segments
-                 if Path(s).exists() and Path(s).stat().st_size > 0]
+                 if Path(s).exists() and Path(s).stat().st_size > 10_000]
         if not valid:
             return
         finalize_segments(valid, self.out_path, self._seg_dir)
