@@ -172,32 +172,32 @@ jobs:
             -e CF_TUNNEL_TOKEN -e VNC_PASSWORD -e VNC_PUBLIC_URL -e MANUAL_JOIN_WAIT_SEC -e MANUAL_MODE \
             "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
 
-          "$RUNNER_TEMP/watch_stage.sh" "portal_ready,join_clicked,preflight_done"
+          bash "$RUNNER_TEMP/watch_stage.sh" "portal_ready,join_clicked,preflight_done"
 
       - name: 2. Wait & click Join button
         id: s2
         if: success() && steps.s1.outputs.exited != 'true' && steps.s1.outputs.stage != 'preflight_done'
-        run: "$RUNNER_TEMP/watch_stage.sh" "join_clicked,preflight_done"
+        run: bash "$RUNNER_TEMP/watch_stage.sh" "join_clicked,preflight_done"
 
       - name: 3. Enter Zoom meeting
         id: s3
         if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done'
-        run: "$RUNNER_TEMP/watch_stage.sh" "in_meeting" "problem"
+        run: bash "$RUNNER_TEMP/watch_stage.sh" "in_meeting" "problem"
 
       - name: 4. Problem occurred — waiting for VNC / sign-in
         id: s4
         if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s3.outputs.problem == 'true'
-        run: "$RUNNER_TEMP/watch_stage.sh" "in_meeting"
+        run: bash "$RUNNER_TEMP/watch_stage.sh" "in_meeting"
 
       - name: 5. Record class & sent image to Telegram
         id: s5
         if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s4.outputs.exited != 'true'
-        run: "$RUNNER_TEMP/watch_stage.sh" "uploading,done"
+        run: bash "$RUNNER_TEMP/watch_stage.sh" "uploading,done"
 
       - name: 6. Upload recording to Telegram
         id: s6
         if: success() && steps.s1.outputs.exited != 'true' && steps.s2.outputs.exited != 'true' && steps.s2.outputs.stage != 'preflight_done' && steps.s3.outputs.exited != 'true' && steps.s4.outputs.exited != 'true' && steps.s5.outputs.exited != 'true'
-        run: "$RUNNER_TEMP/watch_stage.sh" "__exit__"
+        run: bash "$RUNNER_TEMP/watch_stage.sh" "__exit__"
 
       - name: Finalize & Upload Recording if Cancelled or Interrupted
         if: always()
