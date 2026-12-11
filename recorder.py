@@ -851,9 +851,25 @@ def _bot_photo(path: str, caption: str) -> None:
 
 
 async def notify_photo(zp, caption: str) -> None:
+    shot = "/tmp/zoom_debug.png"
+    captured = False
     try:
-        shot = "/tmp/zoom_debug.png"
-        await zp.screenshot(path=shot)
+        await zp.screenshot(path=shot, timeout=10000, animations="disabled")
+        captured = True
+    except Exception:
+        try:
+            r = await asyncio.to_thread(
+                sh,
+                ["ffmpeg", "-y", "-f", "x11grab", "-video_size", "1920x1080", "-i", f"{DISPLAY}.0", "-vframes", "1", shot],
+                timeout=10,
+            )
+            captured = r.returncode == 0 and Path(shot).exists() and Path(shot).stat().st_size > 0
+        except Exception:
+            captured = False
+    if not captured:
+        log("Telegram screenshot failed (capture unavailable)")
+        return
+    try:
         await asyncio.to_thread(_bot_photo, shot, caption)
     except Exception as e:
         log(f"Telegram screenshot failed ({type(e).__name__})")
@@ -1576,7 +1592,12 @@ async def wait_and_join(context, page):
 
     # Pre-scan Today's Classes tab for active or live cards
     card, btn = await find_active_join(page)
-    is_live_or_ready = bool(card and (ACTIVE_CLASS_INFO.get("is_live_now") or ACTIVE_CLASS_INFO.get("is_ready")))
+    is_live_or_ready = bool(
+        card and (
+            ACTIVE_CLASS_INFO.get("is_live_now")
+            or (ACTIVE_CLASS_INFO.get("window") is None and ACTIVE_CLASS_INFO.get("is_ready"))
+        )
+    )
 
     # ----------------------------------------------------------------------
     # Scenario A: Explicit immediate test requested (e.g. class_start="now")
@@ -1841,9 +1862,10 @@ async def click_browser_join(zp) -> bool:
                     await loc.scroll_into_view_if_needed()
                     if await human_cursor.click(zp, loc):
                         log(f"Human-clicked 'Join from browser' ({r})")
-                        await asyncio.sleep(2.0)
-                        if zp.url != url_before or "/wc/" in zp.url:
-                            return True
+                        for _ in range(10):
+                            await asyncio.sleep(0.5)
+                            if zp.url != url_before or "/wc/" in zp.url or await _has_webclient(zp.context, zp):
+                                return True
             except Exception:
                 continue
 
@@ -1857,9 +1879,10 @@ async def click_browser_join(zp) -> bool:
                     await l0.scroll_into_view_if_needed()
                     if await human_cursor.click(zp, l0):
                         log("Human-clicked 'Join from browser' (selector)")
-                        await asyncio.sleep(2.0)
-                        if zp.url != url_before or "/wc/" in zp.url:
-                            return True
+                        for _ in range(10):
+                            await asyncio.sleep(0.5)
+                            if zp.url != url_before or "/wc/" in zp.url or await _has_webclient(zp.context, zp):
+                                return True
         except Exception:
             pass
 
@@ -2011,7 +2034,7 @@ async def on_signin_page(zp) -> bool:
         return False
 
 
-async def _find_in_pages_and_frames(zp, selectors: tuple[str, ...] | list[str]):
+async def _find_in_pages_and_frames(zp, selectors: tuple[str, ...] | list[str], exclude_re: re.Pattern | None = None):
     """Search current page frames and any open context pages/frames for first visible match."""
     pages = [zp] + [p for p in zp.context.pages if p != zp and not p.is_closed()]
     for pg in pages:
@@ -2023,6 +2046,11 @@ async def _find_in_pages_and_frames(zp, selectors: tuple[str, ...] | list[str]):
                     for i in range(min(cnt, 5)):
                         loc = locs.nth(i)
                         if await asyncio.wait_for(loc.is_visible(), 1.5):
+                            if exclude_re is not None:
+                                txt = (await asyncio.wait_for(loc.inner_text(), 1.0) or "").strip()
+                                aria = (await asyncio.wait_for(loc.get_attribute("aria-label"), 1.0) or "").strip()
+                                if exclude_re.search(f"{txt} {aria}"):
+                                    continue
                             return pg, fr, loc
                 except Exception:
                     continue
@@ -2035,18 +2063,21 @@ async def zoom_signin(zp) -> bool:
     across iframes or newly opened Zoom sign-in tabs."""
     if not (ZOOM_EMAIL and ZOOM_PASS):
         return False
+    OAUTH_TXT_RE = re.compile(r"\b(google|apple|facebook|sso|microsoft|passkey)\b", re.I)
     EMAIL_SELS = (
         "input#email", "input[name='email']", "input[type='email']",
         "input[autocomplete='username']", "input[placeholder*='email' i]", "input[aria-label*='email' i]",
     )
     PW_SELS = ("input#password", "input[name='password']", "input[type='password']")
     NEXT_SELS = (
-        "button#js_btn_next", "button:has-text('Continue')", "button:has-text('Next')",
-        "[role='button']:has-text('Continue')", "[role='button']:has-text('Next')", "button[type='submit']",
+        "button#js_btn_next", "button:text-is('Next')", "button:text-is('Continue')",
+        "button[type='submit']", "button:has-text('Next')", "button:has-text('Continue')",
+        "[role='button']:text-is('Next')", "[role='button']:text-is('Continue')",
     )
     SUBMIT_SELS = (
-        "button#js_btn_login", "button:has-text('Sign In')", "button:has-text('Sign in')",
-        "button[type='submit']", "button:has-text('Continue')",
+        "button#js_btn_login", "button:text-is('Sign In')", "button:text-is('Sign in')",
+        "button[type='submit']", "button:has-text('Sign In')", "button:has-text('Sign in')",
+        "button:text-is('Continue')", "button:has-text('Continue')",
     )
 
     try:
@@ -2070,7 +2101,7 @@ async def zoom_signin(zp) -> bool:
             # Check if password field is already visible on the same screen
             _, _, pw_loc = await _find_in_pages_and_frames(target_pg, PW_SELS)
             if pw_loc is None:
-                pg_n, _, next_btn = await _find_in_pages_and_frames(target_pg, NEXT_SELS)
+                pg_n, _, next_btn = await _find_in_pages_and_frames(target_pg, NEXT_SELS, exclude_re=OAUTH_TXT_RE)
                 if next_btn is not None:
                     await human_cursor.click(pg_n, next_btn)
                 else:
@@ -2087,12 +2118,17 @@ async def zoom_signin(zp) -> bool:
                 await asyncio.sleep(0.5)
 
         if pw_loc is None:
-            log("Zoom sign-in: password field did not become visible (CAPTCHA or verification step may be active)")
+            snippet = ""
+            try:
+                snippet = re.sub(r"\s+", " ", await page_text(target_pg)).strip()[:140]
+            except Exception:
+                pass
+            log(f"Zoom sign-in: password field did not become visible on {mask_url(target_pg.url)} ({snippet})")
             return False
 
         await human_cursor.type_text(target_pg, pw_loc, ZOOM_PASS)
         await asyncio.sleep(0.4)
-        pg_s, _, sub_btn = await _find_in_pages_and_frames(target_pg, SUBMIT_SELS)
+        pg_s, _, sub_btn = await _find_in_pages_and_frames(target_pg, SUBMIT_SELS, exclude_re=OAUTH_TXT_RE)
         if sub_btn is not None:
             await human_cursor.click(pg_s, sub_btn)
         else:
@@ -3291,7 +3327,7 @@ async def main() -> int:
         media.start()
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-06a (known-good 11-26h join flow + tab-only capture + cancel recovery)")
+        log("Recorder build 2026-12-11a (known-good 11-26h join flow + non-OAuth zoom_signin + X11 screenshot fallback)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
 
