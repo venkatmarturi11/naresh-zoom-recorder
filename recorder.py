@@ -1106,19 +1106,30 @@ def _url_has_token(url: str) -> bool:
     return bool(url and re.search(r"[?&](?:tk|zak|pwd)=", url, re.I))
 
 
+def _extract_meeting_id(url: str) -> str:
+    try:
+        m = re.search(r"/(\d{9,12})(?:[/?#]|$)", urllib.parse.urlparse(url).path)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
 def remember_meeting_url(url: str) -> None:
     """Keep the fullest (most parameter/token-carrying) real meeting link we see."""
     global MEETING_URL
     if not url or SIGNIN_URL_RE.search(url) or make_web_client_url(url) is None:
         return
-    curr_has_tok = _url_has_token(MEETING_URL)
+    curr_mid = _extract_meeting_id(MEETING_URL)
+    new_mid = _extract_meeting_id(url)
+    same_meeting = not (curr_mid and new_mid and curr_mid != new_mid)
+    curr_has_tok = _url_has_token(MEETING_URL) if same_meeting else False
     new_has_tok = _url_has_token(url)
     if curr_has_tok and not new_has_tok:
         return
-    curr_q = len(urllib.parse.urlparse(MEETING_URL).query) if MEETING_URL else -1
+    curr_q = len(urllib.parse.urlparse(MEETING_URL).query) if (MEETING_URL and same_meeting) else -1
     new_q = len(urllib.parse.urlparse(url).query)
     # Always keep the fullest link with tokens (tk=, pwd=, etc.) so no signin/register is needed
-    if not MEETING_URL or (new_has_tok and not curr_has_tok) or new_q > curr_q:
+    if not MEETING_URL or not same_meeting or (new_has_tok and not curr_has_tok) or new_q > curr_q:
         MEETING_URL = url
         try:
             Path("/tmp/zoom_meeting_url.txt").write_text(url, encoding="utf-8")
@@ -1785,19 +1796,28 @@ async def auto_discover_cards(page):
             const seen = new Set();
             for (const btn of buttons) {
                 let el = btn.parentElement;
-                let found = false;
+                let bestEl = null;
+                let bestText = '';
                 for (let d = 0; d < 10 && el && el !== document.body; d++, el = el.parentElement) {
+                    const joinCount = [...el.querySelectorAll('button, a, [role="button"]')]
+                        .filter(e => {
+                            const t = (e.textContent || '').trim();
+                            return joinRe.test(t) && t.length < 30 && e.offsetParent !== null;
+                        }).length;
+                    if (joinCount > 1) break;
                     const text = (el.innerText || '').trim();
-                    if (timeRe.test(text) && text.length < 1000 && !seen.has(text)) {
-                        seen.add(text);
-                        const marker = '__card_' + results.length;
-                        el.setAttribute('data-portal-card', marker);
-                        results.push(marker);
-                        found = true;
-                        break;
+                    if (text.length >= 1000) break;
+                    if (joinCount === 1 && timeRe.test(text)) {
+                        bestEl = el;
+                        bestText = text;
                     }
                 }
-                if (!found && btn.parentElement) {
+                if (bestEl && !seen.has(bestText)) {
+                    seen.add(bestText);
+                    const marker = '__card_' + results.length;
+                    bestEl.setAttribute('data-portal-card', marker);
+                    results.push(marker);
+                } else if (!bestEl && btn.parentElement) {
                     let p = btn.parentElement;
                     for (let d = 0; d < 6 && p && p !== document.body; d++) {
                         const cls = String(p.className || '').toLowerCase();
@@ -1870,7 +1890,11 @@ async def find_active_join(page):
             raw = (await card.inner_text(timeout=2000)).strip()
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
             title = lines[0] if lines else f"Card #{idx}"
-            if len(lines) > 1 and ("hrs" in lines[0].lower() or "left" in lines[0].lower()):
+            if len(lines) > 1 and (
+                re.fullmatch(r"(?:ongoing|upcoming|live|scheduled|completed)", lines[0], re.I)
+                or "hrs" in lines[0].lower()
+                or "left" in lines[0].lower()
+            ):
                 title = lines[1]
             title = re.sub(r"\b(join|live)\b", "", title, flags=re.I).strip(" -•|") or title[:40]
 
@@ -2287,7 +2311,7 @@ async def click_join(context, page, btn, wait_sec: int = 10):
     except Exception:
         pass
     try:
-        async with context.expect_page(timeout=3000) as new_page_info:
+        async with context.expect_page(timeout=4500) as new_page_info:
             if not await human_cursor.click(page, btn, pre_wander=True):
                 try:
                     await btn.click(force=True, timeout=3000)
@@ -2337,7 +2361,8 @@ async def click_join(context, page, btn, wait_sec: int = 10):
         if (
             not dom_fallback_tried
             and not probe.zoom_urls
-            and time.monotonic() - started_wait >= 3.0
+            and not probe.events
+            and time.monotonic() - started_wait >= 3.5
             and len(context.pages) <= len(known_pages)
             and not _is_zoom_host(page.url)
         ):
@@ -3924,7 +3949,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12f (Playwright Chromium + ClickProbe + strict_live + fast Join polling + HumanCursor Bezier)")
+        log("Recorder build 2026-12-12g (Playwright Chromium + single-card match + ClickProbe + strict_live + HumanCursor Bezier)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
