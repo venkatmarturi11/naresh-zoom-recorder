@@ -2092,13 +2092,13 @@ async def wait_and_join(context, page):
                     f"Join button is active and clickable! Clicking Join for '{ACTIVE_CLASS_TITLE}'...",
                 )
                 prev_url = page.url
-                zp = await click_join(context, page, btn, wait_sec=25)
+                zp = await click_join(context, page, btn, wait_sec=10)
                 if zp is not None:
                     step.record("Join Button", "✅", "Clicked Join button; Zoom window opened successfully")
                     return zp
 
                 step.record("Join Button", "🔄", "Join click did not open Zoom yet; waiting for host to activate meeting")
-                await asyncio.sleep(5)
+                await asyncio.sleep(2)
                 since_reload = time.monotonic() - last_reload
                 if since_reload >= 60:
                     try:
@@ -2168,7 +2168,7 @@ async def wait_and_join(context, page):
 LAST_ZOOM_URL = ""  # the exact link the portal opened (used only to reload after a browser error)
 
 
-async def click_join(context, page, btn, wait_sec: int = 25):
+async def click_join(context, page, btn, wait_sec: int = 10):
     known_pages = set(context.pages)
     try:  # the portal button's own link is the best source of the meeting id/password/token
         href = await btn.get_attribute("href") or ""
@@ -2188,10 +2188,10 @@ async def click_join(context, page, btn, wait_sec: int = 25):
     except Exception:
         pass
     try:
-        async with context.expect_page(timeout=5000) as new_page_info:
+        async with context.expect_page(timeout=3000) as new_page_info:
             if not await human_cursor.click(page, btn, pre_wander=True):
                 try:
-                    await btn.click(force=True, timeout=4000)
+                    await btn.click(force=True, timeout=3000)
                 except Exception:
                     await btn.evaluate("b => b.click()")
         await new_page_info.value
@@ -2218,13 +2218,13 @@ async def click_join(context, page, btn, wait_sec: int = 25):
                 return p
         if (
             not dom_fallback_tried
-            and time.monotonic() - started_wait >= 5.0
+            and time.monotonic() - started_wait >= 3.0
             and len(context.pages) <= len(known_pages)
             and not _is_zoom_host(page.url)
         ):
             dom_fallback_tried = True
             try:
-                await btn.click(force=True, timeout=3000)
+                await btn.click(force=True, timeout=2500)
             except Exception:
                 try:
                     await btn.evaluate("b => b.click()")
@@ -2241,6 +2241,8 @@ async def click_join(context, page, btn, wait_sec: int = 25):
     for p in list(context.pages):
         if p not in known_pages and not _is_zoom_host(p.url):
             try:
+                if p.url and not p.url.startswith("about:"):
+                    log(f"Non-Zoom tab opened after Join click: {mask_url(p.url)}")
                 await p.close()
             except Exception:
                 pass
@@ -3783,7 +3785,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12c (Patchright Chrome + popup policy allow + HumanCursor Bezier)")
+        log("Recorder build 2026-12-12d (Patchright Chrome + fast Join polling + HumanCursor Bezier)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
