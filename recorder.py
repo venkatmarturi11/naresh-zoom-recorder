@@ -42,14 +42,9 @@ try:
 except AttributeError:
     pass  # Windows doesn't have tzset
 
-try:
-    from patchright.async_api import TimeoutError as PWTimeout
-    from patchright.async_api import async_playwright
-    PLAYWRIGHT_ENGINE = "patchright"
-except ImportError:
-    from playwright.async_api import TimeoutError as PWTimeout
-    from playwright.async_api import async_playwright
-    PLAYWRIGHT_ENGINE = "playwright"
+from playwright.async_api import TimeoutError as PWTimeout
+from playwright.async_api import async_playwright
+PLAYWRIGHT_ENGINE = "playwright"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -2350,6 +2345,8 @@ async def click_join(context, page, btn, wait_sec: int = 10):
             try:
                 await btn.click(force=True, timeout=2500)
             except Exception:
+                pass
+            if len(context.pages) <= len(known_pages) and not probe.zoom_urls:
                 try:
                     await btn.evaluate("b => b.click()")
                 except Exception:
@@ -2370,7 +2367,13 @@ async def click_join(context, page, btn, wait_sec: int = 10):
         diag.append(f"portal message: {msg}")
     diag.extend(probe.events[-8:])
     if not diag:
-        diag.append("no network call, no new tab and no message after click")
+        try:
+            bdesc = await btn.evaluate(
+                "b => `${b.tagName.toLowerCase()} class='${String(b.className||'').slice(0,40)}' text='${(b.innerText||'').trim().slice(0,25)}' disabled=${Boolean(b.disabled)}`"
+            )
+            diag.append(f"no network call, no new tab, no message after clicking [{bdesc}]")
+        except Exception:
+            diag.append("no network call, no new tab and no message after click")
     JOIN_DIAG = " || ".join(diag)
     log(f"Join diagnostics: {JOIN_DIAG[:600]}")
 
@@ -3921,7 +3924,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12e (Patchright Chrome + ClickProbe + strict_live + fast Join polling + HumanCursor Bezier)")
+        log("Recorder build 2026-12-12f (Playwright Chromium + ClickProbe + strict_live + fast Join polling + HumanCursor Bezier)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
@@ -3939,7 +3942,9 @@ async def main() -> int:
         }))
 
         async with async_playwright() as pw:
-            launch_kw = dict(
+            log(f"🌐 Launching browser engine={PLAYWRIGHT_ENGINE} channel=chromium")
+            context = await pw.chromium.launch_persistent_context(
+                str(prof_dir),
                 headless=False,
                 timezone_id="Asia/Kolkata",
                 locale="en-IN",
@@ -3949,19 +3954,14 @@ async def main() -> int:
                 accept_downloads=False,
                 no_viewport=True,
             )
-            chrome_bin = Path("/opt/google/chrome/chrome").exists() or bool(shutil.which("google-chrome"))
-            if chrome_bin:
-                launch_kw["channel"] = "chrome"
-            log(f"🌐 Launching browser engine={PLAYWRIGHT_ENGINE} channel={launch_kw.get('channel', 'chromium')}")
-            context = await pw.chromium.launch_persistent_context(str(prof_dir), **launch_kw)
 
             # --- Inject authenticated Zoom session if configured -----------
             await setup_zoom_session(context)
 
-            # NOTE: Avoid context.add_init_script DOM injection/HTML rewriting so Patchright
-            # preserves clean document integrity across Zoom & Google reCAPTCHA frames.
-            # External protocol launch (zoommtg://) is blocked via Chrome policy, Preferences,
-            # and the context.route() abort rule below; popups/CSS are handled cleanly after admission.
+            # --- Block desktop-app zoommtg:// protocol loop (zero DOM/style mutation) ---
+            await context.add_init_script("""
+                const _open=window.open;window.open=(u,...a)=>(u&&/^zoom(mtg|us)?:/i.test(String(u))?null:_open.call(window,u,...a));
+            """)
 
             # --- Block zoommtg:// and external OAuth / social-login providers at the network layer ---
             # Only block EXTERNAL login providers. Do NOT block zoom.us/signin or zoom.us/wc paths

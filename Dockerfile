@@ -39,17 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip uninstall -y playwright >/dev/null 2>&1 || true \
-    && pip install --no-cache-dir -r requirements.txt \
-    && python -c "from patchright.async_api import async_playwright; print('patchright import OK')"
-
-# Install official Google Chrome (used via Patchright channel="chrome" to avoid Chromium automation leaks)
-RUN apt-get update \
-    && curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
-    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
-    && rm -f /tmp/chrome.deb \
-    && rm -rf /var/lib/apt/lists/* \
-    && test -x /opt/google/chrome/chrome
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Chromium enterprise policy: grant media stream permissions & disable protocol popups
 RUN mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed
