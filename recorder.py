@@ -2185,11 +2185,10 @@ async def click_join(context, page, btn, wait_sec: int = 25):
         pass
     try:
         await human_cursor.ensure_in_viewport(btn)
-        await human_cursor.ambient_wander(page)
     except Exception:
         pass
     try:
-        async with context.expect_page(timeout=6000) as new_page_info:
+        async with context.expect_page(timeout=5000) as new_page_info:
             if not await human_cursor.click(page, btn, pre_wander=True):
                 try:
                     await btn.click(force=True, timeout=4000)
@@ -2197,12 +2196,14 @@ async def click_join(context, page, btn, wait_sec: int = 25):
                     await btn.evaluate("b => b.click()")
         await new_page_info.value
     except PWTimeout:
-        pass  # same-tab redirect; handled by the URL scan below
+        pass  # same-tab redirect or async window.open; handled below
     except Exception:
         pass
 
-    end = time.monotonic() + wait_sec
+    started_wait = time.monotonic()
+    end = started_wait + wait_sec
     last_wander = 0.0
+    dom_fallback_tried = False
     while time.monotonic() < end:
         for p in context.pages:
             if _is_zoom_host(p.url):
@@ -2215,6 +2216,20 @@ async def click_join(context, page, btn, wait_sec: int = 25):
                 except Exception:
                     pass
                 return p
+        if (
+            not dom_fallback_tried
+            and time.monotonic() - started_wait >= 5.0
+            and len(context.pages) <= len(known_pages)
+            and not _is_zoom_host(page.url)
+        ):
+            dom_fallback_tried = True
+            try:
+                await btn.click(force=True, timeout=3000)
+            except Exception:
+                try:
+                    await btn.evaluate("b => b.click()")
+                except Exception:
+                    pass
         if time.monotonic() - last_wander >= 2.0:
             last_wander = time.monotonic()
             try:
@@ -3768,7 +3783,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12b (Patchright Chrome + HumanCursor Bezier + full link recovery + live milestones)")
+        log("Recorder build 2026-12-12c (Patchright Chrome + popup policy allow + HumanCursor Bezier)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
@@ -3779,7 +3794,10 @@ async def main() -> int:
         (prof_dir / "Default" / "Preferences").write_text(json.dumps({
             "protocol_handler": {
                 "excluded_schemes": {"zoommtg": True, "zoomus": True, "zoom": True}
-            }
+            },
+            "profile": {
+                "default_content_setting_values": {"popups": 1}
+            },
         }))
 
         async with async_playwright() as pw:
