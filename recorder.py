@@ -42,8 +42,14 @@ try:
 except AttributeError:
     pass  # Windows doesn't have tzset
 
-from playwright.async_api import TimeoutError as PWTimeout
-from playwright.async_api import async_playwright
+try:
+    from patchright.async_api import TimeoutError as PWTimeout
+    from patchright.async_api import async_playwright
+    PLAYWRIGHT_ENGINE = "patchright"
+except ImportError:
+    from playwright.async_api import TimeoutError as PWTimeout
+    from playwright.async_api import async_playwright
+    PLAYWRIGHT_ENGINE = "playwright"
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -730,11 +736,11 @@ class HumanCursor:
             cur_x, cur_y = self._get_origin(page)
             vw, vh = await self._viewport_size(page)
             mode = random.random()
-            if mode < 0.45:
+            if mode < 0.50:
                 tx = max(40.0, min(vw - 40.0, cur_x + random.uniform(-75.0, 75.0)))
                 ty = max(40.0, min(vh - 40.0, cur_y + random.uniform(-55.0, 55.0)))
                 await self.move_to(page, tx, ty, overshoot=False, steady=True)
-            elif mode < 0.85:
+            else:
                 zones = (
                     (random.uniform(vw * 0.30, vw * 0.70), random.uniform(vh * 0.22, vh * 0.62)),
                     (random.uniform(vw * 0.20, vw * 0.55), random.uniform(vh * 0.62, vh * 0.84)),
@@ -742,14 +748,6 @@ class HumanCursor:
                 )
                 tx, ty = random.choice(zones)
                 await self.move_to(page, tx, ty, overshoot=True)
-            else:
-                delta = random.choice((-30, 30))
-                try:
-                    await page.mouse.wheel(0, delta)
-                    await asyncio.sleep(random.uniform(0.10, 0.20))
-                    await page.mouse.wheel(0, -delta)
-                except Exception:
-                    pass
         except Exception:
             pass
 
@@ -909,7 +907,6 @@ CHROMIUM_ARGS = [
     "--window-size=1920,1080",
     "--window-position=0,0",
     "--start-maximized",
-    "--disable-infobars",
     "--disable-notifications",
     "--autoplay-policy=no-user-gesture-required",
     "--no-first-run",
@@ -2810,7 +2807,7 @@ async def zoom_prejoin(zp) -> None:
                 if await signin_btn.count() and await signin_btn.is_visible():
                     if ZOOM_EMAIL and ZOOM_PASS:
                         step.record("Zoom Pre-Join", "🔑", "Bot check requested sign-in; signing in with ZOOM_EMAIL")
-                        await signin_btn.click()
+                        await human_cursor.click(zp, signin_btn)
                         await asyncio.sleep(2)
                         if await zoom_signin(zp):
                             return
@@ -2831,6 +2828,12 @@ async def zoom_prejoin(zp) -> None:
                 await asyncio.sleep(1)
                 if await in_meeting(zp) or await on_signin_page(zp):
                     return
+                try:
+                    t_post = await page_text(zp)
+                    if re.search(r"(automated bots?|bots? aren't allowed|sign in to join)", t_post, re.I):
+                        break
+                except Exception:
+                    pass
             break  # Crucial: NEVER click Join a second time (re-clicking invalidates attendee token)
         await human_cursor.ambient_wander(zp)
         await asyncio.sleep(1)
@@ -2852,7 +2855,6 @@ POPUP_PATTERNS = [
     r"^maybe later$",
     r"^no,? thanks$",
     r"^continue without (audio|microphone|camera|audio and video)$",
-    r"^continue$",
     r"^allow access\b",
 ]
 
@@ -3123,7 +3125,8 @@ async def wait_in_meeting(zp, max_wait: int = 0):
                 step.record("Remote Desktop", "🔗", f"Web VNC ready: {late_vnc}")
                 await notify(f"🔗 Remote Desktop is now ready:\n{late_vnc}")
 
-        await dismiss_popups(zp)
+        if not needs_human and not human_interaction_notified:
+            await dismiss_popups(zp)
 
         elapsed = time.monotonic() - started_wait
         if elapsed - last_diag >= 30:
@@ -3765,7 +3768,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12a (HumanCursor Bernstein trajectory engine + full link recovery + live milestones)")
+        log("Recorder build 2026-12-12b (Patchright Chrome + HumanCursor Bezier + full link recovery + live milestones)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
@@ -3780,8 +3783,7 @@ async def main() -> int:
         }))
 
         async with async_playwright() as pw:
-            context = await pw.chromium.launch_persistent_context(
-                str(prof_dir),
+            launch_kw = dict(
                 headless=False,
                 timezone_id="Asia/Kolkata",
                 locale="en-IN",
@@ -3791,24 +3793,19 @@ async def main() -> int:
                 accept_downloads=False,
                 no_viewport=True,
             )
+            chrome_bin = Path("/opt/google/chrome/chrome").exists() or bool(shutil.which("google-chrome"))
+            if chrome_bin:
+                launch_kw["channel"] = "chrome"
+            log(f"🌐 Launching browser engine={PLAYWRIGHT_ENGINE} channel={launch_kw.get('channel', 'chromium')}")
+            context = await pw.chromium.launch_persistent_context(str(prof_dir), **launch_kw)
 
             # --- Inject authenticated Zoom session if configured -----------
             await setup_zoom_session(context)
 
-            # --- Inject popup_guard.js into every page/frame ---------------
-            guard_js = Path("/app/popup_guard.js")
-            if not guard_js.exists():
-                guard_js = Path(__file__).parent / "popup_guard.js"
-            if guard_js.exists():
-                await context.add_init_script(path=str(guard_js))
-                log("Injected popup_guard.js")
-            else:
-                log("popup_guard.js not found; skipping in-page popup guard")
-
-            # --- Block desktop-app zoommtg:// protocol loop ----------------
-            await context.add_init_script("""
-                const _open=window.open;window.open=(u,...a)=>(u&&/^zoom(mtg|us)?:/i.test(String(u))?null:_open.call(window,u,...a));
-            """)
+            # NOTE: Avoid context.add_init_script DOM injection/HTML rewriting so Patchright
+            # preserves clean document integrity across Zoom & Google reCAPTCHA frames.
+            # External protocol launch (zoommtg://) is blocked via Chrome policy, Preferences,
+            # and the context.route() abort rule below; popups/CSS are handled cleanly after admission.
 
             # --- Block zoommtg:// and external OAuth / social-login providers at the network layer ---
             # Only block EXTERNAL login providers. Do NOT block zoom.us/signin or zoom.us/wc paths
