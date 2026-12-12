@@ -1888,6 +1888,7 @@ async def find_active_join(page):
             is_ready = await join_ready(btn)
             w = card_window(raw, now)
             is_live_now = False
+            strict_live = False
             dist_to_now = 999999.0
             start_str = ""
             end_str = ""
@@ -1898,6 +1899,7 @@ async def find_active_join(page):
                 start_str = start.strftime("%I:%M %p")
                 end_str = end.strftime("%I:%M %p")
                 is_live_now = (start - timedelta(minutes=15)) <= now <= (end + timedelta(minutes=15))
+                strict_live = (start - timedelta(minutes=2)) <= now <= end
                 dist_to_now = abs((now - start).total_seconds())
                 if is_live_now:
                     status_str = f"🟢 LIVE NOW ({start_str} - {end_str})"
@@ -1911,9 +1913,9 @@ async def find_active_join(page):
             log(f"   [{idx}] {title[:35]:<35} -> {status_str} | Join ready: {is_ready}")
 
             if is_live_now and is_ready and matches_kw:
-                score = (0, 0, dist_to_now)
+                score = (0, 0 if strict_live else 1, dist_to_now)
             elif is_live_now and is_ready:
-                score = (1, 0, dist_to_now)
+                score = (1, 0 if strict_live else 1, dist_to_now)
             elif is_ready:
                 score = (2, 0 if matches_kw else 1, dist_to_now)
             elif is_live_now and matches_kw:
@@ -2036,6 +2038,7 @@ async def wait_and_join(context, page):
     deadline = time.monotonic() + MAX_WAIT_MIN * 60
     last_wait_log = 0.0
     last_reload = time.monotonic()
+    join_fails = 0
 
     # --- Phase 1: Wait calmly until class start time (only if NOT already live/ready) ---
     if not is_live_or_ready and not is_immediate and diff_to_start > 0:
@@ -2097,7 +2100,14 @@ async def wait_and_join(context, page):
                     step.record("Join Button", "✅", "Clicked Join button; Zoom window opened successfully")
                     return zp
 
-                step.record("Join Button", "🔄", "Join click did not open Zoom yet; waiting for host to activate meeting")
+                step.record("Join Button", "🔄", f"Join click #{join_fails + 1} did not open Zoom. {JOIN_DIAG[:200]}".strip())
+                join_fails += 1
+                if join_fails in (2, 6, 12):
+                    await notify(
+                        f"⚠️ Join clicked {join_fails}x for '{ACTIVE_CLASS_TITLE}' but Zoom never opened.\n"
+                        f"What the portal did: {JOIN_DIAG[:600]}"
+                    )
+                    await notify_photo(page, f"Portal after Join click #{join_fails}")
                 await asyncio.sleep(2)
                 since_reload = time.monotonic() - last_reload
                 if since_reload >= 60:
@@ -2166,10 +2176,104 @@ async def wait_and_join(context, page):
 
 
 LAST_ZOOM_URL = ""  # the exact link the portal opened (used only to reload after a browser error)
+ZOOM_URL_IN_TEXT = re.compile(
+    r"https?://[\w.-]*zoom(?:gov)?\.(?:us|com|cn)/[^\s\"'<>\\]+", re.I
+)
+JOIN_DIAG = ""
+
+
+class ClickProbe:
+    """Watches XHR/fetch/document responses and tabs after a Join click."""
+
+    def __init__(self, context, page):
+        self.context, self.page = context, page
+        self.events: list[str] = []
+        self.zoom_urls: list[str] = []
+        self._tasks: set = set()
+
+    def _on_response(self, r):
+        t = asyncio.create_task(self._handle(r))
+        self._tasks.add(t)
+        t.add_done_callback(self._tasks.discard)
+
+    async def _handle(self, r):
+        try:
+            req = r.request
+            rtype = req.resource_type
+            if rtype not in ("xhr", "fetch", "document"):
+                return
+            u = urllib.parse.urlparse(r.url)
+            path = re.sub(r"\d{6,}", "<id>", u.path)
+            self.events.append(f"{req.method} {rtype} {u.hostname}{path} -> {r.status}")
+            if rtype == "document" and _is_zoom_host(r.url):
+                self.zoom_urls.append(r.url)
+            if rtype in ("xhr", "fetch"):
+                try:
+                    body = await asyncio.wait_for(r.text(), 3)
+                except Exception:
+                    body = ""
+                flat = body.replace("\\/", "/").replace("\\u0026", "&")
+                m = ZOOM_URL_IN_TEXT.search(flat)
+                if m:
+                    self.zoom_urls.append(m.group(0))
+                    self.events.append("reply contains a Zoom link")
+                elif body:
+                    self.events.append("reply: " + re.sub(r"\s+", " ", redact(body))[:160])
+        except Exception:
+            pass
+
+    def _on_page(self, p):
+        self.events.append("new tab opened")
+
+    def start(self):
+        try:
+            self.page.on("response", self._on_response)
+            self.context.on("page", self._on_page)
+        except Exception:
+            pass
+
+    async def drain(self, timeout: float = 1.0):
+        pending = [t for t in list(self._tasks) if not t.done()]
+        if pending:
+            try:
+                await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout)
+            except Exception:
+                pass
+
+    def stop(self):
+        for obj, ev, fn in ((self.page, "response", self._on_response), (self.context, "page", self._on_page)):
+            try:
+                obj.remove_listener(ev, fn)
+            except Exception:
+                pass
+        for t in list(self._tasks):
+            if not t.done():
+                t.cancel()
+
+
+async def portal_message(page) -> str:
+    """Visible toast / alert / modal text on the portal."""
+    try:
+        txt = await page.evaluate(
+            """() => {
+              const sel = '[role=alert],[role=status],[role=dialog],.toast,.Toastify,.swal2-popup,'
+                + '.modal.show,.ant-message,.ant-notification,.alert,[class*=toast i],[class*=snack i]';
+              return [...document.querySelectorAll(sel)]
+                .filter(e => e.offsetParent !== null || getComputedStyle(e).position === 'fixed')
+                .map(e => (e.innerText || '').trim()).filter(Boolean).join(' | ').slice(0, 300);
+            }"""
+        )
+        return re.sub(r"\s+", " ", txt or "")
+    except Exception:
+        return ""
 
 
 async def click_join(context, page, btn, wait_sec: int = 10):
+    global JOIN_DIAG
     known_pages = set(context.pages)
+    probe = ClickProbe(context, page)
+    probe.start()
+    href = ""
     try:  # the portal button's own link is the best source of the meeting id/password/token
         href = await btn.get_attribute("href") or ""
         if href:
@@ -2204,6 +2308,7 @@ async def click_join(context, page, btn, wait_sec: int = 10):
     end = started_wait + wait_sec
     last_wander = 0.0
     dom_fallback_tried = False
+    direct_open_tried = False
     while time.monotonic() < end:
         for p in context.pages:
             if _is_zoom_host(p.url):
@@ -2211,13 +2316,32 @@ async def click_join(context, page, btn, wait_sec: int = 10):
                 LAST_ZOOM_URL = p.url
                 remember_meeting_url(p.url)
                 log(f"Captured Zoom URL: {mask_url(p.url)}")
+                probe.stop()
                 try:
                     await human_cursor.ambient_wander(p)
                 except Exception:
                     pass
                 return p
+        if not direct_open_tried and time.monotonic() - started_wait >= 4.0 and len(context.pages) <= len(known_pages):
+            target = ""
+            if probe.zoom_urls:
+                target = probe.zoom_urls[-1]
+                log(f"Portal reply carried a Zoom link but no tab opened; opening it directly: {mask_url(target)}")
+            elif href.startswith(("http://", "https://")) and href.split("#")[0] != page.url.split("#")[0]:
+                target = href
+                log(f"Join click opened nothing; opening button link directly: {mask_url(target)}")
+            if target:
+                direct_open_tried = True
+                remember_meeting_url(target)
+                end = max(end, time.monotonic() + 7.0)
+                try:
+                    np_ = await context.new_page()
+                    await np_.goto(target, wait_until="domcontentloaded", timeout=15000)
+                except Exception as e:
+                    log(f"Direct open hiccup ({type(e).__name__})")
         if (
             not dom_fallback_tried
+            and not probe.zoom_urls
             and time.monotonic() - started_wait >= 3.0
             and len(context.pages) <= len(known_pages)
             and not _is_zoom_host(page.url)
@@ -2237,6 +2361,18 @@ async def click_join(context, page, btn, wait_sec: int = 10):
             except Exception:
                 pass
         await asyncio.sleep(0.5)
+
+    await probe.drain(timeout=1.0)
+    msg = await portal_message(page)
+    probe.stop()
+    diag = []
+    if msg:
+        diag.append(f"portal message: {msg}")
+    diag.extend(probe.events[-8:])
+    if not diag:
+        diag.append("no network call, no new tab and no message after click")
+    JOIN_DIAG = " || ".join(diag)
+    log(f"Join diagnostics: {JOIN_DIAG[:600]}")
 
     for p in list(context.pages):
         if p not in known_pages and not _is_zoom_host(p.url):
@@ -3785,7 +3921,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12d (Patchright Chrome + fast Join polling + HumanCursor Bezier)")
+        log("Recorder build 2026-12-12e (Patchright Chrome + ClickProbe + strict_live + fast Join polling + HumanCursor Bezier)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
