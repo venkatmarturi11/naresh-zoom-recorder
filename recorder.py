@@ -10,9 +10,12 @@ Pipeline:  Xvfb + PulseAudio -> Chromium (Playwright) -> portal login ->
 All configuration comes from environment variables (GitHub Secrets).
 """
 import asyncio
+import hashlib
+import hmac
 import json
 import math
 import os
+import platform
 import random
 import re
 import shutil
@@ -123,7 +126,8 @@ PASS_SEL = _env("PASS_SELECTOR", 'input[type="password"]')
 # Popup / tab guard configuration
 _ALLOWED_RAW = _env("ALLOWED_HOSTS", "")
 ALLOWED_HOSTS = [h.strip() for h in _ALLOWED_RAW.split(",") if h.strip()]
-BLOCK_TRACKERS = _env("BLOCK_TRACKERS", "1") != "0"
+# Opt-in only: context.route() turns on CDP Fetch interception & disables HTTP cache across Zoom/reCAPTCHA
+BLOCK_TRACKERS = _env("BLOCK_TRACKERS", "0") == "1"
 
 TRACKER_DOMAINS = [
     "google-analytics.com", "analytics.google.com", "googletagmanager.com",
@@ -173,6 +177,8 @@ ZOOM_EMAIL = _env("ZOOM_EMAIL")
 ZOOM_PASS = _env("ZOOM_PASS")
 ZOOM_COOKIES = _env("ZOOM_COOKIES")
 ZOOM_COOKIES_FILE = _env("ZOOM_COOKIES_FILE")
+ZOOM_SESSION_CACHE_PATH = _env("ZOOM_SESSION_CACHE_PATH", "/out/zoom_session.enc")
+ZOOM_SESSION_CACHED_LOADED = False
 CF_TUNNEL_TOKEN = _env("CF_TUNNEL_TOKEN")
 VNC_PASSWORD = _env("VNC_PASSWORD")
 VNC_PUBLIC_URL = _env("VNC_PUBLIC_URL")
@@ -810,8 +816,160 @@ def parse_session_tokens(raw_text: str) -> list:
     return res
 
 
+_AUTH_COOKIE_NAMES = frozenset({
+    "_zm_ssid", "cred", "_zm_kms", "_zm_auth", "_zm_o2_at", "zm_gnl_guid", "_zm_mtk_guid",
+})
+
+
+def _session_cipher_key() -> bytes | None:
+    """Derive symmetric key from secret env vars so cached cookies stay unreadable without repo secrets."""
+    parts = [
+        _env("TG_BOT_TOKEN"),
+        _env("TG_API_HASH"),
+        _env("PORTAL_PASS"),
+        _env("ZOOM_PASS"),
+        _env("ZOOM_SESSION_SECRET"),
+    ]
+    material = "|".join(p for p in parts if p)
+    if not material:
+        return None
+    return hashlib.sha256(f"zoom-session-v1:{material}".encode("utf-8")).digest()
+
+
+def _xor_keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    blocks = []
+    counter = 0
+    produced = 0
+    while produced < length:
+        blocks.append(hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest())
+        produced += 32
+        counter += 1
+    return b"".join(blocks)[:length]
+
+
+def encrypt_session_blob(raw_bytes: bytes) -> bytes | None:
+    key = _session_cipher_key()
+    if not key or not raw_bytes:
+        return None
+    nonce = os.urandom(16)
+    stream = _xor_keystream(key, nonce, len(raw_bytes))
+    ct = bytes(a ^ b for a, b in zip(raw_bytes, stream))
+    tag = hmac.new(key, b"ZS1" + nonce + ct, hashlib.sha256).digest()
+    return b"ZS1" + nonce + tag + ct
+
+
+def decrypt_session_blob(blob: bytes) -> bytes | None:
+    key = _session_cipher_key()
+    if not key or not blob or len(blob) <= 51 or not blob.startswith(b"ZS1"):
+        return None
+    nonce = blob[3:19]
+    tag = blob[19:51]
+    ct = blob[51:]
+    expected = hmac.new(key, b"ZS1" + nonce + ct, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected):
+        return None
+    stream = _xor_keystream(key, nonce, len(ct))
+    return bytes(a ^ b for a, b in zip(ct, stream))
+
+
+def _filter_zoom_cookies(cookies: list[dict]) -> list[dict]:
+    now = time.time()
+    kept = []
+    for c in cookies or []:
+        if not isinstance(c, dict):
+            continue
+        dom = str(c.get("domain") or "").lower().lstrip(".")
+        if not (dom == "zoom.us" or dom.endswith(".zoom.us")):
+            continue
+        name = str(c.get("name") or "").strip()
+        if not name or c.get("value") is None:
+            continue
+        exp = c.get("expires")
+        try:
+            if exp is not None and float(exp) > 0 and float(exp) < now:
+                continue
+        except Exception:
+            pass
+        item = {
+            "name": name,
+            "value": str(c["value"]),
+            "domain": str(c.get("domain") or ".zoom.us"),
+            "path": str(c.get("path") or "/"),
+            "secure": bool(c.get("secure", True)),
+            "httpOnly": bool(c.get("httpOnly", False)),
+        }
+        ss = c.get("sameSite")
+        if ss in ("Strict", "Lax", "None"):
+            item["sameSite"] = ss
+        try:
+            if exp is not None and float(exp) > 0:
+                item["expires"] = float(exp)
+        except Exception:
+            pass
+        kept.append(item)
+    return kept
+
+
+def _has_zoom_auth_cookie(cookies: list[dict]) -> bool:
+    return any(c.get("name") in _AUTH_COOKIE_NAMES and c.get("value") for c in (cookies or []))
+
+
+def _read_cached_zoom_cookies() -> list[dict]:
+    p = Path(ZOOM_SESSION_CACHE_PATH)
+    try:
+        if not p.exists() or not p.is_file() or p.stat().st_size == 0:
+            return []
+        plain = decrypt_session_blob(p.read_bytes())
+        if not plain:
+            return []
+        arr = json.loads(plain.decode("utf-8"))
+        if isinstance(arr, list):
+            return _filter_zoom_cookies(arr)
+    except Exception:
+        pass
+    return []
+
+
+async def save_zoom_session(context) -> bool:
+    """Persist live Zoom cookies in encrypted form so subsequent runs stay signed in."""
+    try:
+        raw = await context.cookies([
+            "https://zoom.us",
+            "https://app.zoom.us",
+            "https://us06web.zoom.us",
+        ])
+        cookies = _filter_zoom_cookies(raw)
+        if not cookies:
+            return False
+        # Never overwrite an existing authenticated session with guest-only cookies
+        existing = _read_cached_zoom_cookies()
+        if existing and _has_zoom_auth_cookie(existing) and not _has_zoom_auth_cookie(cookies):
+            return False
+        payload = json.dumps(cookies, separators=(",", ":")).encode("utf-8")
+        enc = encrypt_session_blob(payload)
+        if not enc:
+            return False
+        dest = Path(ZOOM_SESSION_CACHE_PATH)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(".tmp")
+        tmp.write_bytes(enc)
+        try:
+            os.chmod(tmp, 0o644)  # Readable by host actions/cache runner outside container; encrypted with secrets
+        except Exception:
+            pass
+        tmp.replace(dest)
+        auth_kind = "authenticated" if _has_zoom_auth_cookie(cookies) else "session"
+        log(f"💾 Saved {len(cookies)} encrypted Zoom {auth_kind} cookies to {dest.name}")
+        return True
+    except Exception as e:
+        log(f"Zoom session save skipped ({type(e).__name__})")
+        return False
+
+
 async def setup_zoom_session(context) -> int:
     """Injects user authentication session tokens into browser context before join."""
+    global ZOOM_SESSION_CACHED_LOADED
+    ZOOM_SESSION_CACHED_LOADED = False
     cookie_text = ""
     source = ""
 
@@ -837,13 +995,19 @@ async def setup_zoom_session(context) -> int:
         cookie_text = ZOOM_COOKIES
         source = "ZOOM_COOKIES secret"
 
-    if not cookie_text.strip():
-        log("ℹ️ No Zoom session credentials configured (using normal browser session)")
-        return 0
+    tokens = []
+    if cookie_text.strip():
+        tokens = parse_session_tokens(cookie_text)
+        if not tokens:
+            log(f"⚠️ Could not parse tokens from {source}")
+    else:
+        tokens = _read_cached_zoom_cookies()
+        if tokens:
+            source = "encrypted session cache"
+            ZOOM_SESSION_CACHED_LOADED = True
 
-    tokens = parse_session_tokens(cookie_text)
     if not tokens:
-        log(f"⚠️ Could not parse tokens from {source}")
+        log("ℹ️ No Zoom session credentials configured (using normal browser session)")
         return 0
 
     loaded = 0
@@ -898,7 +1062,7 @@ CHROMIUM_ARGS = [
     "--disable-dev-shm-usage",
     "--disable-blink-features=AutomationControlled",
     "--use-fake-ui-for-media-stream",
-    "--use-fake-device-for-media-stream",
+    "--enable-unsafe-swiftshader",
     "--window-size=1920,1080",
     "--window-position=0,0",
     "--start-maximized",
@@ -907,6 +1071,23 @@ CHROMIUM_ARGS = [
     "--no-first-run",
     "--disable-features=Translate",
 ]
+
+
+def _find_chrome_channel() -> str | None:
+    """Use real Google Chrome Stable when installed (Docker/desktop); fall back to Chromium otherwise."""
+    override = _env("CHROME_CHANNEL")
+    if override.lower() in ("none", "chromium", "0"):
+        return None
+    if override:
+        return override
+    if platform.system() == "Windows":
+        win_chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if win_chrome.exists():
+            return "chrome"
+    for p in ("/opt/google/chrome/chrome", "/usr/bin/google-chrome", "/usr/bin/google-chrome-stable"):
+        if Path(p).exists():
+            return "chrome"
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -2121,7 +2302,8 @@ async def wait_and_join(context, page):
 
                 step.record("Join Button", "🔄", f"Join click #{join_fails + 1} did not open Zoom. {JOIN_DIAG[:200]}".strip())
                 join_fails += 1
-                if join_fails in (2, 6, 12):
+                past_start = is_immediate or datetime.now(IST) >= start_dt - timedelta(seconds=30)
+                if past_start and join_fails in (2, 6, 12):
                     await notify(
                         f"⚠️ Join clicked {join_fails}x for '{ACTIVE_CLASS_TITLE}' but Zoom never opened.\n"
                         f"What the portal did: {JOIN_DIAG[:600]}"
@@ -2657,17 +2839,17 @@ async def zoom_signin(zp) -> bool:
         return False
     OAUTH_TXT_RE = re.compile(r"\b(google|apple|facebook|sso|microsoft|passkey)\b", re.I)
     EMAIL_SELS = (
-        "input#email", "input[name='email']", "input[type='email']",
+        "input#email", "input[name='account']", "input[name='email']", "input[type='email']",
         "input[autocomplete='username']", "input[placeholder*='email' i]", "input[aria-label*='email' i]",
     )
     PW_SELS = ("input#password", "input[name='password']", "input[type='password']")
     NEXT_SELS = (
-        "button#js_btn_next", "button:text-is('Next')", "button:text-is('Continue')",
+        "button#signin_btn_next", "button#js_btn_next", "button:text-is('Next')", "button:text-is('Continue')",
         "button[type='submit']", "button:has-text('Next')", "button:has-text('Continue')",
         "[role='button']:text-is('Next')", "[role='button']:text-is('Continue')",
     )
     SUBMIT_SELS = (
-        "button#js_btn_login", "button:text-is('Sign In')", "button:text-is('Sign in')",
+        "button#signin_btn_login", "button#js_btn_login", "button:text-is('Sign In')", "button:text-is('Sign in')",
         "button[type='submit']", "button:has-text('Sign In')", "button:has-text('Sign in')",
         "button:text-is('Continue')", "button:has-text('Continue')",
     )
@@ -2706,6 +2888,19 @@ async def zoom_signin(zp) -> bool:
                 pg_p, _, pl = await _find_in_pages_and_frames(target_pg, PW_SELS)
                 if pl is not None:
                     target_pg, pw_loc = pg_p, pl
+                    break
+                # Fail fast if an interactive reCAPTCHA bframe popped up so VNC link arrives sooner
+                recaptcha_visible = False
+                for fr in target_pg.frames:
+                    furl = (fr.url or "").lower()
+                    if "recaptcha" in furl and "bframe" in furl:
+                        try:
+                            if await fr.locator("body").is_visible():
+                                recaptcha_visible = True
+                                break
+                        except Exception:
+                            pass
+                if recaptcha_visible and time.monotonic() >= end_pw - 9.0:
                     break
                 await asyncio.sleep(0.5)
 
@@ -3268,6 +3463,11 @@ async def wait_in_meeting(zp, max_wait: int = 0):
                     continue  # Re-evaluate admission/prejoin state before triggering VNC alert
 
         if needs_human and not human_interaction_notified:
+            if ZOOM_SESSION_CACHED_LOADED and (is_bot_wall or is_signin_wall):
+                try:
+                    Path(ZOOM_SESSION_CACHE_PATH).unlink(missing_ok=True)
+                except Exception:
+                    pass
             human_interaction_notified = True
             vnc_url = await wait_for_vnc_url(timeout=15.0)
             vnc_url_sent = bool(vnc_url and vnc_url.startswith("http"))
@@ -3949,7 +4149,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-12g (Playwright Chromium + single-card match + ClickProbe + strict_live + HumanCursor Bezier)")
+        log("Recorder build 2026-12-14a (Google Chrome + no-Fetch-route + encrypted Zoom session cache)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
@@ -3966,10 +4166,10 @@ async def main() -> int:
             },
         }))
 
+        chrome_channel = _find_chrome_channel()
         async with async_playwright() as pw:
-            log(f"🌐 Launching browser engine={PLAYWRIGHT_ENGINE} channel=chromium")
-            context = await pw.chromium.launch_persistent_context(
-                str(prof_dir),
+            log(f"🌐 Launching browser engine={PLAYWRIGHT_ENGINE} channel={chrome_channel or 'chromium'}")
+            launch_kw = dict(
                 headless=False,
                 timezone_id="Asia/Kolkata",
                 locale="en-IN",
@@ -3978,6 +4178,12 @@ async def main() -> int:
                 permissions=["microphone", "camera"],
                 accept_downloads=False,
                 no_viewport=True,
+            )
+            if chrome_channel:
+                launch_kw["channel"] = chrome_channel
+            context = await pw.chromium.launch_persistent_context(
+                str(prof_dir),
+                **launch_kw,
             )
 
             # --- Inject authenticated Zoom session if configured -----------
@@ -3988,24 +4194,7 @@ async def main() -> int:
                 const _open=window.open;window.open=(u,...a)=>(u&&/^zoom(mtg|us)?:/i.test(String(u))?null:_open.call(window,u,...a));
             """)
 
-            # --- Block zoommtg:// and external OAuth / social-login providers at the network layer ---
-            # Only block EXTERNAL login providers. Do NOT block zoom.us/signin or zoom.us/wc paths
-            # because Zoom sometimes routes /wc/ join through brief signin redirects that resolve
-            # automatically when the tk= token is valid.
-            SIGNIN_ABORT_RE = re.compile(
-                r"(facebook\.com/login|accounts\.google\.com|appleid\.apple\.com|"
-                r"login\.microsoftonline\.com)", re.I
-            )
-            async def _abort_route(route):
-                await route.abort()
-
-            await context.route(
-                re.compile(r"^zoom(mtg|us)?://", re.I),
-                _abort_route,
-            )
-            await context.route(SIGNIN_ABORT_RE, _abort_route)
-
-            # --- Block tracker / ad domains --------------------------------
+            # --- Opt-in tracker blocker only (CDP context.route disables HTTP cache & breaks reCAPTCHA if always on) ---
             if BLOCK_TRACKERS and TRACKER_DOMAINS:
                 async def _block_tracker(route):
                     await route.abort()
@@ -4101,6 +4290,7 @@ async def main() -> int:
                     )
                     zoom_active.set()
                     set_stage("in_meeting")
+                    await save_zoom_session(context)
 
                     await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
                     await notify_photo(zoom_page, "📸 You're in the meeting — recording starts now")
@@ -4138,6 +4328,7 @@ async def main() -> int:
                     await zoom_prejoin(zoom_page)
                     zoom_page = await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
                     set_stage("in_meeting")
+                    await save_zoom_session(context)
                     await join_audio(zoom_page)
                     dismiss_browser_prompt()
                     await set_clean_presentation_view(zoom_page, settle_fullscreen=True)
@@ -4169,6 +4360,10 @@ async def main() -> int:
                 if recorder.proc is not None:
                     step.record("Video Processing", "🔄", "Stopping FFmpeg & concatenating/remuxing segments to MP4 (+faststart)")
                     await asyncio.to_thread(recorder.stop)
+                try:
+                    await save_zoom_session(context)
+                except Exception:
+                    pass
                 try:
                     await asyncio.wait_for(context.close(), timeout=3.0)
                 except Exception:

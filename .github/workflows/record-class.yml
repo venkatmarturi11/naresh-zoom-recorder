@@ -56,6 +56,15 @@ jobs:
       - name: Pull pre-built image
         run: docker pull -q "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/naresh-zoom-recorder:latest"
 
+      - name: Restore encrypted Zoom session cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: out/zoom_session.enc
+          key: zoom-session-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            zoom-session-v1-
+
       - name: 1. Start recorder & portal login
         id: s1
         env:
@@ -87,6 +96,7 @@ jobs:
           MANUAL_MODE: ${{ inputs.manual_mode || vars.MANUAL_MODE || 'false' }}
         run: |
           mkdir -p out && chmod 777 out
+          chmod 666 out/zoom_session.enc 2>/dev/null || true
           touch out/step_summary.md && chmod 666 out/step_summary.md
 
           if [ -n "$ZOOM_COOKIES" ]; then
@@ -238,6 +248,14 @@ jobs:
             "$IMAGE" \
             /app/recorder.py --finalize-upload
 
+      - name: Save encrypted Zoom session cache
+        if: always() && hashFiles('out/zoom_session.enc') != ''
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: out/zoom_session.enc
+          key: zoom-session-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Publish Step Summary to GitHub Job
         if: always()
         run: |
@@ -271,6 +289,7 @@ jobs:
             out/*.txt
             out/*.log
             !out/zoom_cookies.txt
+            !out/zoom_session.enc
             /tmp/*.log
           retention-days: 7
           if-no-files-found: ignore
