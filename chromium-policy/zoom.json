@@ -1,9 +1,5 @@
 {
   "ExternalProtocolDialogShowAlwaysOpenCheckbox": false,
-  "URLBlocklist": [
-    "zoommtg://*",
-    "zoomus://*"
-  ],
   "DefaultNotificationsSetting": 2,
   "DefaultPopupsSetting": 1,
   "PasswordManagerEnabled": false,

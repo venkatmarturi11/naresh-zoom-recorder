@@ -4189,12 +4189,20 @@ async def main() -> int:
             # --- Inject authenticated Zoom session if configured -----------
             await setup_zoom_session(context)
 
-            # --- Block desktop-app zoommtg:// protocol loop (zero DOM/style mutation) ---
+            # --- Block desktop-app zoommtg:// protocol loop (zero chrome-error redirect) ---
             await context.add_init_script("""
                 const _open=window.open;window.open=(u,...a)=>(u&&/^zoom(mtg|us)?:/i.test(String(u))?null:_open.call(window,u,...a));
             """)
 
-            # --- Opt-in tracker blocker only (CDP context.route disables HTTP cache & breaks reCAPTCHA if always on) ---
+            async def _abort_route(route):
+                await route.abort()
+
+            await context.route(
+                re.compile(r"^zoom(mtg|us)?://", re.I),
+                _abort_route,
+            )
+
+            # --- Opt-in tracker blocker only (global HTTP interception degrades Zoom/reCAPTCHA) ---
             if BLOCK_TRACKERS and TRACKER_DOMAINS:
                 async def _block_tracker(route):
                     await route.abort()
