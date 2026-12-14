@@ -40,7 +40,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: record-${{ inputs.class_keyword || vars.CLASS_KEYWORD || 'default' }}
+  group: record-${{ inputs.class_keyword || vars.CLASS_KEYWORD || 'default' }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'scheduled' }}
   cancel-in-progress: false
 
 jobs:
