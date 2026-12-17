@@ -2806,6 +2806,8 @@ async def _reset_to_student_portal(context, zoom_active: asyncio.Event):
     clear_stage("in_meeting")
     clear_stage("problem")
     clear_remembered_meeting_url()
+    _ZOOM_FS_ATTEMPTED_IDS.clear()
+    _ZOOM_SHARE_FS_IDS.clear()
     fresh_page = await context.new_page()
     for p in list(context.pages):
         if p != fresh_page:
@@ -3792,51 +3794,204 @@ async def get_ffmpeg_grab_region(zp) -> tuple[int, int, int, int] | None:
     return (x, y, w, h)
 
 
-async def set_clean_presentation_view(
-    zp, *, settle_fullscreen: bool = False, keep_fullscreen: bool = True
-) -> None:
-    """
-    Configures Zoom Web Client to match the target clean presentation layout (Image 1)
-    while recording ONLY the Zoom meeting tab (zero Chrome tabs/address bar/desktop):
-    - NO Zoom internal full screen mode (prevents black letterbox/pillarbox canvas).
-    - Keeps Chrome itself in browser fullscreen (CDP / F11) so the Zoom tab fills 1920x1080.
-    - Hides the top participant video filmstrip/gallery tiles so the slide fills width/height.
-    - Dismisses popups ('Introducing My Notes', hardware acceleration warning banner).
-    - Injects CSS to keep view permanently clean while preserving the bottom toolbar (#wc-footer).
-    """
-    # 1. Exit Zoom internal HTML5/DOM fullscreen cleanly without disturbing Chrome browser fullscreen
-    try:
-        has_dom_fs = await zp.evaluate(
-            "Boolean(document.fullscreenElement || document.webkitFullscreenElement)"
-        )
-        if has_dom_fs:
-            await zp.evaluate(
-                "() => (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)"
-            )
-            await asyncio.sleep(0.3)
-    except Exception:
-        pass
+_ZOOM_FS_ATTEMPTED_IDS: set[int] = set()
+_ZOOM_SHARE_FS_IDS: set[int] = set()
 
+
+async def _find_meeting_stage_info(zp) -> dict:
+    """Inspect Zoom Web Client for the largest visible presentation/meeting canvas & safe center point."""
+    metrics = await _viewport_metrics(zp)
+    vw = float(metrics.get("iw") or 1920)
+    vh = float(metrics.get("ih") or 1080)
+    best = {"cx": vw * 0.5, "cy": vh * 0.45, "area": 0.0, "w": 0.0, "h": 0.0, "has_stage": False, "vw": vw, "vh": vh}
+    for frame in zp.frames:
+        off_x, off_y = 0.0, 0.0
+        try:
+            if frame != zp.main_frame:
+                fe = await frame.frame_element()
+                fbox = await fe.bounding_box()
+                if fbox:
+                    off_x, off_y = float(fbox["x"]), float(fbox["y"])
+        except Exception:
+            pass
+        try:
+            cand = await asyncio.wait_for(
+                frame.evaluate("""() => {
+                    let top = null;
+                    const els = document.querySelectorAll('canvas, video');
+                    for (const el of els) {
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 200 || r.height < 140) continue;
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                        const area = r.width * r.height;
+                        const cls = (el.id + ' ' + el.className + ' ' + (el.parentElement ? el.parentElement.className : '')).toLowerCase();
+                        const bonus = /share|present|stage|content|main/.test(cls) ? 1.5 : 1.0;
+                        if (!top || area * bonus > top.score) {
+                            top = {
+                                cx: r.left + r.width / 2,
+                                cy: r.top + r.height / 2,
+                                w: r.width,
+                                h: r.height,
+                                area: area,
+                                score: area * bonus,
+                            };
+                        }
+                    }
+                    return top;
+                }"""),
+                2.0,
+            )
+            if cand and float(cand.get("area", 0)) > best["area"]:
+                cx = max(vw * 0.15, min(vw * 0.85, float(cand["cx"]) + off_x))
+                cy = max(max(65.0, vh * 0.12), min(vh - 95.0, float(cand["cy"]) + off_y))
+                best = {
+                    "cx": cx,
+                    "cy": cy,
+                    "area": float(cand["area"]),
+                    "w": float(cand["w"]),
+                    "h": float(cand["h"]),
+                    "has_stage": True,
+                    "vw": vw,
+                    "vh": vh,
+                }
+        except Exception:
+            continue
+    return best
+
+
+async def _is_zoom_meeting_fullscreen(zp, stage: dict | None = None) -> bool:
+    """Return True if Zoom's meeting presentation view is already in fullscreen mode."""
     try:
         for frame in zp.frames:
+            try:
+                has_dom_fs = await asyncio.wait_for(
+                    frame.evaluate("Boolean(document.fullscreenElement || document.webkitFullscreenElement)"),
+                    1.5,
+                )
+                if has_dom_fs:
+                    return True
+            except Exception:
+                continue
             try:
                 exit_fs = frame.locator(
                     "button[aria-label*='exit full' i], button[title*='exit full' i], "
                     "button:has-text('Exit Full Screen'), [class*='exit-fullscreen'], "
                     "[class*='fullscreen-exit']"
                 ).first
-                if await exit_fs.count() and await exit_fs.is_visible():
-                    await exit_fs.click(timeout=800)
-                    await asyncio.sleep(0.3)
-                    break
+                if await asyncio.wait_for(exit_fs.count(), 1.0) > 0:
+                    return True
+            except Exception:
+                continue
+        if stage and stage.get("has_stage"):
+            vw = float(stage.get("vw") or 1920)
+            vh = float(stage.get("vh") or 1080)
+            if stage.get("w", 0) >= vw * 0.96 and stage.get("h", 0) >= vh * 0.94:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+async def _enter_zoom_meeting_fullscreen(zp, *, force_once: bool = False) -> bool:
+    """
+    Enter Zoom Web Client's presentation fullscreen via double-tap on the meeting/share stage
+    (eliminating surrounding black background/bars) without toggling an already-fullscreen view off.
+    """
+    pid = id(zp)
+    stage = await _find_meeting_stage_info(zp)
+    if await _is_zoom_meeting_fullscreen(zp, stage):
+        _ZOOM_FS_ATTEMPTED_IDS.add(pid)
+        if stage.get("has_stage"):
+            _ZOOM_SHARE_FS_IDS.add(pid)
+        return True
+
+    has_share_stage = stage.get("has_stage", False) and stage.get("w", 0) >= 400 and stage.get("h", 0) >= 250
+    should_try = (
+        (force_once and pid not in _ZOOM_FS_ATTEMPTED_IDS)
+        or (has_share_stage and pid not in _ZOOM_SHARE_FS_IDS)
+    )
+    if not should_try:
+        return False
+
+    _ZOOM_FS_ATTEMPTED_IDS.add(pid)
+    if has_share_stage:
+        _ZOOM_SHARE_FS_IDS.add(pid)
+
+    cx, cy = float(stage["cx"]), float(stage["cy"])
+    try:
+        await zp.bring_to_front()
+    except Exception:
+        pass
+    try:
+        await human_cursor.move_to(zp, cx, cy, overshoot=False, steady=True)
+    except Exception:
+        pass
+    try:
+        await zp.mouse.dblclick(cx, cy, delay=65)
+        log(f"🖱️ Double-tapped Zoom meeting stage at ({cx:.0f}, {cy:.0f}) to remove black borders")
+        await asyncio.sleep(0.6)
+    except Exception as e:
+        log(f"Zoom stage double-tap skipped ({type(e).__name__})")
+
+    if await _is_zoom_meeting_fullscreen(zp):
+        try:
+            await zp.mouse.move(2.0, 2.0)
+        except Exception:
+            pass
+        return True
+
+    # Fallback: try Zoom's View -> Full Screen menu if double-tap didn't trigger DOM fullscreen
+    try:
+        for frame in zp.frames:
+            try:
+                view_btn = frame.locator("button:has-text('View'), button[aria-label*='View' i]").first
+                if await view_btn.count() and await view_btn.is_visible():
+                    await view_btn.click(timeout=1000)
+                    await asyncio.sleep(0.25)
+                    fs_item = frame.locator(
+                        "[role='menuitem']:has-text('Full Screen'), "
+                        "[role='menuitem']:has-text('Fullscreen'), "
+                        "button:has-text('Full Screen')"
+                    ).first
+                    if await fs_item.count() and await fs_item.is_visible():
+                        await fs_item.click(timeout=1000)
+                        await asyncio.sleep(0.5)
+                        break
+                    await zp.mouse.click(2.0, 2.0)
             except Exception:
                 continue
     except Exception:
         pass
 
-    # 2. Ensure Chrome itself is in browser fullscreen (ONLY Zoom tab visible, zero Chrome UI)
+    try:
+        await zp.mouse.move(2.0, 2.0)
+    except Exception:
+        pass
+    return await _is_zoom_meeting_fullscreen(zp)
+
+
+async def set_clean_presentation_view(
+    zp, *, settle_fullscreen: bool = False, keep_fullscreen: bool = True
+) -> None:
+    """
+    Configures browser + Zoom Web Client into full-bleed clean presentation view:
+    - Puts Chrome itself into browser fullscreen (F11 / CDP) so tabs/URL bar vanish (1920x1080).
+    - Double-taps the Zoom meeting/share stage once to enter Zoom presentation fullscreen so
+      surrounding black margins disappear (guarded so repeated housekeeping never toggles it off).
+    - Hides the top participant video filmstrip/gallery tiles.
+    - Dismisses popups ('Introducing My Notes', hardware acceleration warning banner).
+    - Injects CSS to keep the view permanently clean.
+    """
+    # 1. Ensure Chrome itself is in browser fullscreen (F11 / CDP -> 1920x1080, zero Chrome UI)
     if keep_fullscreen:
         await ensure_browser_fullscreen(zp, settle=settle_fullscreen)
+
+    # 2. Enter Zoom's own full-screen presentation mode via safe guarded double-tap
+    if keep_fullscreen:
+        await _enter_zoom_meeting_fullscreen(zp, force_once=settle_fullscreen)
+        if settle_fullscreen:
+            await asyncio.sleep(0.8)
 
     # 3. Try to hide video panel via Zoom UI if present
     try:
