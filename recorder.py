@@ -1029,13 +1029,17 @@ async def setup_zoom_session(context) -> int:
     return loaded
 
 HIDE_CSS = """
-/* Top filmstrip / participant video tiles (matches Image 1: shared screen fills full width/height) */
+/* Top/floating participant video tiles & suspension strips (shared screen stays full width/height) */
 .speaker-bar, .speaker-bar-container, .filmstrip-box, .filmstrip,
 .sharing-layout__speaker-bar, .speaker-active-container, .video-avatar-box,
-.video-box__video-list, [class*='filmstrip'], [class*='speaker-bar'],
-[class*='speaker-video'], [class*='gallery-video'], [class*='video-avatar-list'],
-[class*='video-bar'] {
+.video-box__video-list, .suspension-window,
+[class*='filmstrip'], [class*='speaker-bar'], [class*='speaker-video'],
+[class*='gallery-video'], [class*='video-avatar-list'], [class*='video-bar'],
+[class*='suspension'], [class*='floating-video'], [class*='video-strip'],
+[class*='thumbnail-video'], [class*='draggable-video'], [class*='video-list-container'],
+[data-rec-hide-panel='1'] {
   display: none !important;
+  width: 0 !important;
   height: 0 !important;
   max-height: 0 !important;
   visibility: hidden !important;
@@ -1726,13 +1730,48 @@ async def page_text(page) -> str:
 
 
 async def inject_hide_css(page) -> None:
-    js = (
-        "(css)=>{"
-        "let s=document.getElementById('__rec_hide');"
-        "if(!s){s=document.createElement('style');s.id='__rec_hide';(document.head||document.documentElement).appendChild(s);}"
-        "if(s.textContent!==css){s.textContent=css;}"
-        "}"
-    )
+    js = """(css) => {
+        let s = document.getElementById('__rec_hide');
+        if (!s) {
+            s = document.createElement('style');
+            s.id = '__rec_hide';
+            (document.head || document.documentElement).appendChild(s);
+        }
+        if (s.textContent !== css) s.textContent = css;
+
+        // Also detect & hide Zoom fullscreen's right-side floating draggable participant video strip
+        // regardless of hashed/versioned CSS class names, without ever touching main share canvas or footer.
+        const vw = window.innerWidth || 1920;
+        const vh = window.innerHeight || 1080;
+        if (vw < 700 || !document.body) return;
+        const mainCtrlRe = /\\b(leave|end meeting|join audio|share screen)\\b/i;
+        for (const el of document.querySelectorAll('div, section, aside')) {
+            if (el.getAttribute('data-rec-hide-panel') === '1') continue;
+            const st = getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden') continue;
+            const r = el.getBoundingClientRect();
+            if (r.width < 90 || r.width > Math.min(380, vw * 0.30)) continue;
+            if (r.height < 120 || r.height > Math.max(vh + 80, vh * 1.1)) continue;
+            if (r.left < vw * 0.55 && r.right > vw * 0.38) continue;
+            const cls = String(el.className || '').toLowerCase();
+            const isFloating = (
+                st.position === 'fixed' || st.position === 'absolute'
+                || /draggable|suspension|floating|filmstrip|speaker|video-list|avatar|thumbnail/.test(cls)
+            );
+            if (!isFloating) continue;
+            if (el.querySelector('#wc-footer, #foot-bar, [id*="foot"], input, textarea, form')) continue;
+            let hasBigMedia = false;
+            for (const m of el.querySelectorAll('canvas, video')) {
+                const mr = m.getBoundingClientRect();
+                if (mr.width > 420 || mr.height > 300) { hasBigMedia = true; break; }
+            }
+            if (hasBigMedia) continue;
+            const txt = (el.innerText || '').trim();
+            if (mainCtrlRe.test(txt)) continue;
+            if (!el.querySelector("[class*='avatar'], [class*='video'], [class*='speaker'], [class*='mute'], [class*='name'], svg, video, canvas")) continue;
+            el.setAttribute('data-rec-hide-panel', '1');
+        }
+    }"""
     for frame in page.frames:
         try:
             await frame.evaluate(js, HIDE_CSS)
@@ -3941,11 +3980,11 @@ async def _enter_zoom_meeting_fullscreen(zp, *, force_once: bool = False) -> boo
             pass
         return True
 
-    # Fallback: try Zoom's View -> Full Screen menu if double-tap didn't trigger DOM fullscreen
+    # Fallback: try Zoom's exact View -> Full Screen menu if double-tap didn't trigger DOM fullscreen
     try:
         for frame in zp.frames:
             try:
-                view_btn = frame.locator("button:has-text('View'), button[aria-label*='View' i]").first
+                view_btn = frame.locator("button:text-is('View'), button[aria-label='View' i]").first
                 if await view_btn.count() and await view_btn.is_visible():
                     await view_btn.click(timeout=1000)
                     await asyncio.sleep(0.25)
@@ -4202,7 +4241,7 @@ def _resplit(part_path: str) -> list[str]:
     if out_dir.exists():
         shutil.rmtree(out_dir, ignore_errors=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    res = sh([
+    sh([
         "ffmpeg", "-y", "-i", part_path, "-map", "0", "-c", "copy",
         "-f", "segment", "-segment_time", str(seg_time),
         "-reset_timestamps", "1", "-segment_format", "mp4",
@@ -4256,7 +4295,7 @@ async def upload_to_telegram(path: str) -> None:
 
     try:
         import tgcrypto
-        log("⚡ Fast MTProto crypto engine (TgCrypto) loaded successfully")
+        log(f"⚡ Fast MTProto crypto engine ({tgcrypto.__name__}) loaded successfully")
     except ImportError:
         log("⚠️ TgCrypto not found; using pure-python crypto (slower)")
 
