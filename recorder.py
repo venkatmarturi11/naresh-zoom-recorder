@@ -1067,6 +1067,7 @@ CHROMIUM_ARGS = [
     "--disable-dev-shm-usage",
     "--disable-blink-features=AutomationControlled",
     "--use-fake-ui-for-media-stream",
+    "--use-fake-device-for-media-stream",
     "--enable-unsafe-swiftshader",
     "--window-size=1920,1080",
     "--window-position=0,0",
@@ -1468,6 +1469,9 @@ class MediaStack:
                 f"sink_name={SINK}", f"sink_properties=device.description={SINK}",
             ])
         sh(["pactl", "set-default-sink", SINK])
+        sh(["pactl", "set-sink-mute", SINK, "0"])
+        sh(["pactl", "set-sink-volume", SINK, "100%"])
+        sh(["pactl", "set-source-mute", f"{SINK}.monitor", "0"])
 
         try:
             if "VirtualMic" not in sinks:
@@ -3308,7 +3312,7 @@ POPUP_PATTERNS = [
     r"^not now$",
     r"^maybe later$",
     r"^no,? thanks$",
-    r"^continue without (audio|microphone|camera|audio and video)$",
+    r"^continue without (microphone|camera)$",
     r"^allow access\b",
 ]
 
@@ -3328,7 +3332,7 @@ async def dismiss_popups(zp) -> None:
         except Exception:
             pass
         try:
-            # Dismiss dialogs, modals, and warning banners (e.g. hardware acceleration banner)
+            # Dismiss dialogs, modals, and warning banners (never close active Join Audio modal!)
             close_btn = frame.locator(
                 "[role='dialog'] button[aria-label*='close' i], "
                 ".zm-modal button[aria-label*='close' i], "
@@ -3340,7 +3344,16 @@ async def dismiss_popups(zp) -> None:
             if await close_btn.count() and await close_btn.is_visible():
                 label = (await close_btn.get_attribute("aria-label") or "").lower()
                 text = (await close_btn.inner_text() or "").lower()
-                if not re.search(r"leave|end|exit", label) and not re.search(r"leave|end|exit", text):
+                dialog_txt = ""
+                try:
+                    dialog_txt = (await close_btn.evaluate("e => (e.closest('[role=\"dialog\"], .zm-modal') || {}).innerText || ''") or "").lower()
+                except Exception:
+                    pass
+                if (
+                    not re.search(r"leave|end|exit", label)
+                    and not re.search(r"leave|end|exit", text)
+                    and not re.search(r"join audio|computer audio", dialog_txt)
+                ):
                     await close_btn.click(timeout=800)
         except Exception:
             pass
@@ -3627,34 +3640,143 @@ async def wait_in_meeting(zp, max_wait: int = 0, allow_portal_restart: bool = Fa
     raise RuntimeError(f"Could not confirm that the Zoom meeting was joined within {max_wait}s timeout")
 
 
-async def join_audio(zp) -> None:
-    """Listen-only: join computer audio so we can hear, keep the mic muted."""
-    step.record("Zoom Audio", "🔊", "Connecting to computer audio (listen-only, mic muted)")
-    patterns = [
-        r"join audio by computer",
-        r"join with computer audio",
-        r"computer audio",
-        r"call via device audio",
-        r"join computer audio",
-        r"connect audio",
-        r"^join audio",
-    ]
-    for _ in range(10):
-        for frame in zp.frames:
+async def _is_audio_connected(zp) -> bool:
+    """Return True when Zoom Web Client has connected computer audio (Mute/Unmute control active)."""
+    for frame in zp.frames:
+        try:
+            # If the Join Audio prompt button is still present, computer audio is not yet connected
+            join_by_comp = frame.locator(
+                "button.join-audio-by-computer, button[class*='join-audio-by-computer'], "
+                "button:has-text('Join Audio by Computer'), button:has-text('Join with Computer Audio')"
+            ).first
+            if await join_by_comp.count() and await join_by_comp.is_visible():
+                return False
+        except Exception:
+            pass
+        try:
+            mute_btn = frame.locator(
+                "button:text-is('Mute'), button:text-is('Unmute'), "
+                "button[aria-label*='mute my microphone' i], button[aria-label*='unmute my microphone' i], "
+                "button[aria-label='Mute' i], button[aria-label='Unmute' i]"
+            ).first
+            if await mute_btn.count() and await mute_btn.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+_AUDIO_CONFIRM_SELS = (
+    "button.join-audio-by-computer",
+    "button[class*='join-audio-by-computer']",
+    "button:has-text('Join Audio by Computer')",
+    "button:has-text('Join with Computer Audio')",
+    "button:has-text('Call via Device Audio')",
+    "button:has-text('Join Computer Audio')",
+    "[role='button']:has-text('Join Audio by Computer')",
+)
+_AUDIO_OPENER_SELS = (
+    "[role='tab']:has-text('Computer Audio')",
+    "button:has-text('Computer Audio')",
+    "button[class*='join-audio']",
+    "button[aria-label*='join audio' i]",
+    "button:has-text('Join Audio')",
+    "#wc-footer button:text-is('Audio')",
+    "[id*='foot'] button:text-is('Audio')",
+    "[class*='footer'] button:text-is('Audio')",
+    "button:text-is('Audio')",
+)
+
+
+async def _needs_audio_join(zp) -> bool:
+    """Return True if an explicit Join Audio / Audio / Join Audio by Computer control is visible."""
+    for frame in zp.frames:
+        for sel in _AUDIO_CONFIRM_SELS + _AUDIO_OPENER_SELS:
             try:
-                btn = frame.locator(
-                    "button.join-audio-by-computer, button[class*='join-audio'], "
-                    "button:has-text('Join Audio'), button:has-text('Computer Audio'), "
-                    "button[aria-label*='Join Audio' i]"
-                ).first
-                if await btn.count() and await btn.is_visible():
-                    if await human_cursor.click(zp, btn):
+                loc = frame.locator(sel).first
+                if await loc.count() and await loc.is_visible():
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+async def join_audio(zp) -> None:
+    """Listen-only: two-step Zoom computer audio connect (Audio/Join Audio -> Join Audio by Computer), keeping mic muted."""
+    step.record("Zoom Audio", "🔊", "Connecting to computer audio (listen-only, mic muted)")
+    no_prompt_passes = 0
+
+    for attempt in range(12):
+        if await _is_audio_connected(zp):
+            log("✅ [Zoom Audio] Computer audio confirmed connected")
+            break
+
+        clicked_step = False
+        # Stage 2 first: click "Join Audio by Computer" confirm button if popup is open
+        for frame in zp.frames:
+            for sel in _AUDIO_CONFIRM_SELS:
+                try:
+                    btn = frame.locator(sel).first
+                    if await btn.count() and await btn.is_visible():
+                        if not await human_cursor.click(zp, btn):
+                            await btn.click(force=True, timeout=1500)
+                        log(f"🔊 Clicked Zoom audio confirm button ({sel})")
+                        clicked_step = True
                         break
+                except Exception:
+                    continue
+            if clicked_step:
+                break
+
+        if clicked_step:
+            no_prompt_passes = 0
+            await asyncio.sleep(1.2)
+            if await _is_audio_connected(zp):
+                log("✅ [Zoom Audio] Computer audio confirmed connected")
+                break
+            continue
+
+        # Stage 1: click bottom toolbar "Join Audio" / "Audio" or "Computer Audio" tab to open confirm button
+        for frame in zp.frames:
+            for sel in _AUDIO_OPENER_SELS:
+                try:
+                    btn = frame.locator(sel).first
+                    if await btn.count() and await btn.is_visible():
+                        if not await human_cursor.click(zp, btn):
+                            await btn.click(force=True, timeout=1500)
+                        log(f"🔊 Opened Zoom audio selector ({sel})")
+                        clicked_step = True
+                        break
+                except Exception:
+                    continue
+            if clicked_step:
+                break
+
+        if clicked_step:
+            no_prompt_passes = 0
+            await asyncio.sleep(0.9)
+            continue
+
+        no_prompt_passes += 1
+        if attempt == 0:
+            # Wake auto-hidden Zoom footer toolbar cleanly if fullscreen hid it
+            try:
+                m = await _viewport_metrics(zp)
+                vw = float(m.get("iw") or 1920)
+                vh = float(m.get("ih") or 1080)
+                await zp.mouse.move(vw * 0.5, max(20.0, vh - 28.0))
             except Exception:
                 pass
-        if await click_any(zp, patterns):
+        if no_prompt_passes >= 3:
             break
-        await asyncio.sleep(1.5)
+
+        await asyncio.sleep(1.0)
+
+    if await _is_audio_connected(zp):
+        step.record("Zoom Audio", "✅", "Connected to computer audio (mic muted)")
+    else:
+        log("⚠️ [Zoom Audio] Computer audio button not confirmed yet; monitor will re-check")
+
     await ensure_muted(zp)
     await dismiss_popups(zp)
 
@@ -4060,6 +4182,7 @@ async def set_clean_presentation_view(
 async def monitor(zp, started: float, keep_fullscreen: bool = True) -> str:
     failures = 0
     last_housekeeping = 0.0
+    last_audio_check = time.monotonic()
     last_progress_log = time.monotonic()
     while True:
         elapsed = time.monotonic() - started
@@ -4090,6 +4213,15 @@ async def monitor(zp, started: float, keep_fullscreen: bool = True) -> str:
         if time.monotonic() - last_housekeeping > 10:
             last_housekeeping = time.monotonic()
             await set_clean_presentation_view(zp, keep_fullscreen=keep_fullscreen)
+        if time.monotonic() - last_audio_check >= 25:
+            last_audio_check = time.monotonic()
+            try:
+                if not await _is_audio_connected(zp) and await _needs_audio_join(zp):
+                    log("🔊 [Monitor] Zoom computer audio disconnected; reconnecting...")
+                    await join_audio(zp)
+                    await zp.mouse.move(2.0, 2.0)
+            except Exception:
+                pass
         await asyncio.sleep(3)
 
 

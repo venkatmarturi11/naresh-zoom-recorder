@@ -24,6 +24,9 @@ done
 # Create null sink for audio playback (Chromium audio output -> recorded by FFmpeg)
 pactl load-module module-null-sink sink_name="${SINK}" sink_properties=device.description="${SINK}" >/dev/null 2>&1 || true
 pactl set-default-sink "${SINK}" >/dev/null 2>&1 || true
+pactl set-sink-mute "${SINK}" 0 >/dev/null 2>&1 || true
+pactl set-sink-volume "${SINK}" 100% >/dev/null 2>&1 || true
+pactl set-source-mute "${SINK}.monitor" 0 >/dev/null 2>&1 || true
 
 # Create null sink for virtual microphone input (satisfies WebRTC audio input requirements)
 pactl load-module module-null-sink sink_name="VirtualMic" sink_properties=device.description="VirtualMic" >/dev/null 2>&1 || true
