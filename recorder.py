@@ -86,6 +86,7 @@ CLASS_START = _env("CLASS_START", "19:30")  # HH:MM, IST
 CLASS_END = _env("CLASS_END", "")  # HH:MM, IST (optional hard stop)
 CLASS_DURATION_MIN = _int_env("CLASS_DURATION_MIN", 90)
 MAX_WAIT_MIN = _int_env("MAX_WAIT_MIN", 45)  # wait for Join to activate
+MAX_PORTAL_RESTARTS = _int_env("MAX_PORTAL_RESTARTS", 2)  # auto-restart from portal if Zoom hits sign-in/failure before recording
 MAX_MEETING_SEC = _int_env("MAX_MEETING_SEC", CLASS_DURATION_MIN * 60)
 if CLASS_END and not os.environ.get("MAX_MEETING_SEC", "").strip():
     try:
@@ -2783,6 +2784,42 @@ class SigninRequired(RuntimeError):
     pass
 
 
+class PortalRestartRequired(RuntimeError):
+    """Raised before recording starts when Zoom sign-in/failure should restart cleanly from the student portal."""
+
+
+def clear_remembered_meeting_url() -> None:
+    """Clear stored meeting URL so a fresh portal restart captures a brand-new link."""
+    global MEETING_URL, LAST_ZOOM_URL
+    MEETING_URL = ""
+    LAST_ZOOM_URL = ""
+    try:
+        Path("/tmp/zoom_meeting_url.txt").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+async def _reset_to_student_portal(context, zoom_active: asyncio.Event):
+    """Reset Zoom/tab state safely and return a fresh Page for restarting at the student portal."""
+    zoom_active.clear()
+    clear_stage("join_clicked")
+    clear_stage("in_meeting")
+    clear_stage("problem")
+    clear_remembered_meeting_url()
+    fresh_page = await context.new_page()
+    for p in list(context.pages):
+        if p != fresh_page:
+            try:
+                await p.close()
+            except Exception:
+                pass
+    try:
+        await fresh_page.bring_to_front()
+    except Exception:
+        pass
+    return fresh_page
+
+
 async def on_signin_page(zp) -> bool:
     """True when Zoom / an IdP shows a sign-in wall instead of the meeting."""
     try:
@@ -3340,12 +3377,14 @@ async def in_meeting(zp) -> bool:
     return await is_meeting_admitted(zp)
 
 
-async def wait_in_meeting(zp, max_wait: int = 0):
+async def wait_in_meeting(zp, max_wait: int = 0, allow_portal_restart: bool = False):
     """
     Wait through pre-join, waiting room, or human verification prompt.
     If human interaction is required (bot challenge, CAPTCHA, sign-in wall),
     keeps VNC and browser active, alerts Telegram with VNC link, and waits
     up to MANUAL_JOIN_WAIT_SEC for the user to complete verification.
+    When allow_portal_restart=True, sign-in/bot/generic-join blockers raise
+    PortalRestartRequired cleanly so main() restarts from the student portal.
     Recording begins ONLY once true meeting admission is confirmed.
     Returns the admitted Zoom Page.
     """
@@ -3358,6 +3397,7 @@ async def wait_in_meeting(zp, max_wait: int = 0):
     human_interaction_notified = False
     vnc_url_sent = False
     auto_signin_tried = False
+    signin_grace_until = 0.0
     link_recoveries = 0
     stable = 0
 
@@ -3392,6 +3432,8 @@ async def wait_in_meeting(zp, max_wait: int = 0):
             if link_recoveries < 2 and await _recover_meeting_link(zp, "Zoom dropped to generic Join page", link_recoveries):
                 link_recoveries += 1
                 continue
+            if allow_portal_restart:
+                raise PortalRestartRequired("Zoom dropped to generic Join Meeting page")
             set_stage("problem", "Zoom dropped to generic Join Meeting page")
             await notify_photo(zp, "⚠️ Zoom dropped to the generic Join Meeting page")
             raise RuntimeError("Zoom did not accept the meeting link (generic Join Meeting page)")
@@ -3460,9 +3502,24 @@ async def wait_in_meeting(zp, max_wait: int = 0):
                     pass
             if clicked_signin or await on_signin_page(zp):
                 if await zoom_signin(zp):
+                    signin_grace_until = time.monotonic() + 10.0
                     continue  # Re-evaluate admission/prejoin state before triggering VNC alert
 
-        if needs_human and not human_interaction_notified:
+        if allow_portal_restart and (is_signin_wall or is_bot_wall or is_captcha) and not is_waiting_room and time.monotonic() >= signin_grace_until:
+            reason = (
+                "Zoom requested account sign-in" if is_signin_wall
+                else "Bot verification challenge presented by Zoom" if is_bot_wall
+                else "Zoom security CAPTCHA challenge"
+            )
+            if ZOOM_SESSION_CACHED_LOADED and (is_bot_wall or is_signin_wall):
+                try:
+                    Path(ZOOM_SESSION_CACHE_PATH).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            log(f"🔄 [Portal Restart] {reason} — restarting flow from student portal...")
+            raise PortalRestartRequired(reason)
+
+        if needs_human and not human_interaction_notified and time.monotonic() >= signin_grace_until:
             if ZOOM_SESSION_CACHED_LOADED and (is_bot_wall or is_signin_wall):
                 try:
                     Path(ZOOM_SESSION_CACHE_PATH).unlink(missing_ok=True)
@@ -4149,7 +4206,7 @@ async def main() -> int:
         set_stage("started")
         step.record("Virtual Environment", "🖥️", "Virtual 1080p display (Xvfb) and PulseAudio null sink ready")
         log("Virtual display and audio are ready")
-        log("Recorder build 2026-12-14a (Google Chrome + no-Fetch-route + encrypted Zoom session cache)")
+        log("Recorder build 2026-12-17a (Google Chrome + no-Fetch-route + encrypted Zoom session cache + portal restart fallback)")
         await notify(f"🚀 Started recorder for '{ACTIVE_CLASS_TITLE}' ({CLASS_START or 'now'} IST)")
         if MANUAL_MODE:
             log("🖥️ MANUAL MODE enabled — you control the browser, recorder only captures screen")
@@ -4317,24 +4374,63 @@ async def main() -> int:
 
                 else:
                     # ===== AUTOMATED MODE: existing bot-driven flow =====
-                    await login(page)
-                    await open_todays_classes(page, first_time=True)
-                    set_stage("portal_ready")
-                    zoom_page = await wait_and_join(context, page)
+                    max_portal_attempts = max(1, 1 + MAX_PORTAL_RESTARTS)
+                    zoom_page = None
+                    for portal_attempt in range(1, max_portal_attempts + 1):
+                        is_last_attempt = portal_attempt >= max_portal_attempts
+                        allow_early_restart = (portal_attempt == 1 and not is_last_attempt)
+                        try:
+                            if portal_attempt == 1:
+                                await login(page)
+                                await open_todays_classes(page, first_time=True)
+                                set_stage("portal_ready")
+                            else:
+                                page = await _reset_to_student_portal(context, zoom_active)
+                                await login(page)
+                                await open_todays_classes(page, first_time=False)
 
-                    if zoom_page is None:
-                        set_stage("preflight_done")
-                        step.record("Run Result", "✅", "Pre-flight verification completed successfully. No recording required.")
-                        return 0
+                            zoom_page = await wait_and_join(context, page)
 
-                    set_stage("join_clicked")
-                    await notify(f"🎯 Clicked Join button for '{ACTIVE_CLASS_TITLE}' — opening Zoom...")
-                    zoom_active.set()
-                    await zoom_page.bring_to_front()
+                            if zoom_page is None:
+                                set_stage("preflight_done")
+                                step.record("Run Result", "✅", "Pre-flight verification completed successfully. No recording required.")
+                                return 0
 
-                    zoom_page = await to_web_client(context, zoom_page)
-                    await zoom_prejoin(zoom_page)
-                    zoom_page = await wait_in_meeting(zoom_page, max_wait=MANUAL_JOIN_WAIT_SEC)
+                            set_stage("join_clicked")
+                            if portal_attempt == 1:
+                                await notify(f"🎯 Clicked Join button for '{ACTIVE_CLASS_TITLE}' — opening Zoom...")
+                            else:
+                                await notify(f"🔄 Portal restart ({portal_attempt}/{max_portal_attempts}): clicked Join button for '{ACTIVE_CLASS_TITLE}'...")
+                            zoom_active.set()
+                            await zoom_page.bring_to_front()
+
+                            zoom_page = await to_web_client(context, zoom_page)
+                            await zoom_prejoin(zoom_page)
+                            zoom_page = await wait_in_meeting(
+                                zoom_page,
+                                max_wait=MANUAL_JOIN_WAIT_SEC,
+                                allow_portal_restart=allow_early_restart,
+                            )
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:
+                            err_txt = str(e)
+                            if (
+                                is_last_attempt
+                                or "Meeting ended before" in err_txt
+                                or "did not become active within" in err_txt
+                            ):
+                                raise
+                            step.record(
+                                "Portal Retry",
+                                "🔄",
+                                f"Attempt {portal_attempt}/{max_portal_attempts} triggered restart ({redact(err_txt)[:80]})",
+                            )
+                            log(f"🔄 Zoom entry issue ({redact(err_txt)[:160]}); restarting from student portal ({portal_attempt + 1}/{max_portal_attempts})...")
+                            await notify(f"🔄 Sign-in/join issue ({redact(err_txt)[:120]}); going back to student portal to retry ({portal_attempt + 1}/{max_portal_attempts})...")
+                            await asyncio.sleep(2)
+
                     set_stage("in_meeting")
                     await save_zoom_session(context)
                     await join_audio(zoom_page)
